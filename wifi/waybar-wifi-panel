@@ -1,0 +1,1524 @@
+#!/usr/bin/env python3
+"""A warm GTK 4 layer-shell Wi-Fi control panel with QR sharing for Waybar."""
+
+from __future__ import annotations
+
+import json
+import os
+import signal
+import sys
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from typing import Any
+
+_XDG_CONFIG_HOME = Path(os.environ.get("XDG_CONFIG_HOME") or (Path.home() / ".config"))
+_SUITE_CONFIG_DIR = _XDG_CONFIG_HOME / "waybar-system-panels"
+_SCRIPT_DIR = Path(__file__).resolve().parent
+for _candidate in (
+    _SUITE_CONFIG_DIR / "wifi",
+    _SUITE_CONFIG_DIR / "common",
+    _SCRIPT_DIR,
+    _SCRIPT_DIR.parent / "common",
+):
+    if _candidate.is_dir() and str(_candidate) not in sys.path:
+        sys.path.insert(0, str(_candidate))
+
+from iwd_backend import (  # noqa: E402
+    IwdClient,
+    PassphrasePrompt,
+    SavedOnlyNetwork,
+    WifiError,
+    WifiNetwork,
+    WifiSnapshot,
+    fetch_qr_credential_via_pkexec,
+    format_frequency_band,
+    format_security_type,
+    format_wifi_generation,
+)
+from panel_common import (  # noqa: E402
+    ensure_layer_shell,
+    resolve_popup_position,
+    resolve_style_path,
+)
+from qr_encoder import (  # noqa: E402
+    build_wifi_qr_payload,
+    encode_qr,
+    render_qr_rgba,
+)
+
+
+def _run_check() -> int:
+    client = IwdClient()
+    client.connect_sync()
+    snap = client.snapshot()
+    print(
+        json.dumps(
+            {
+                "device": (
+                    {
+                        "path": snap.device.path,
+                        "name": snap.device.name,
+                        "address": snap.device.address,
+                        "powered": snap.device.powered,
+                        "state": snap.device.state,
+                        "scanning": snap.device.scanning,
+                        "ip_address": snap.device.ip_address,
+                        "band": format_frequency_band(snap.device.frequency_mhz),
+                        "security": snap.device.security_label,
+                        "generation": format_wifi_generation(snap.device.rx_mode),
+                    }
+                    if snap.device
+                    else None
+                ),
+                "connected": (
+                    {
+                        "name": snap.connected.name,
+                        "type": snap.connected.net_type,
+                        "signal_dbm": snap.connected.signal_dbm,
+                        "signal_percent": snap.connected.signal_percent,
+                        "saved": snap.connected.is_saved,
+                    }
+                    if snap.connected
+                    else None
+                ),
+                "available": [
+                    {
+                        "name": n.name,
+                        "type": n.net_type,
+                        "signal_dbm": n.signal_dbm,
+                        "signal_percent": n.signal_percent,
+                        "saved": n.is_saved,
+                    }
+                    for n in snap.available
+                ],
+                "saved_out_of_range": [
+                    {"name": s.name, "type": s.net_type, "hidden": s.hidden}
+                    for s in snap.saved_out_of_range
+                ],
+            },
+            indent=2,
+        )
+    )
+    client.shutdown()
+    return 0
+
+
+# Read-only diagnostics need neither GTK nor a display.
+# Layer-shell must be loaded before PyGObject loads libwayland-client.
+if __name__ == "__main__":
+    if "--check" in sys.argv:
+        raise SystemExit(_run_check())
+    ensure_layer_shell("WAYBAR_WIFI_PANEL_LAYER_SHELL", "waybar-wifi-panel", __file__, sys.argv[1:])
+
+import gi  # noqa: E402
+
+gi.require_version("Gdk", "4.0")
+gi.require_version("Gtk", "4.0")
+gi.require_version("Gtk4LayerShell", "1.0")
+gi.require_version("GLibUnix", "2.0")
+from gi.repository import Gdk, Gio, GLib, GLibUnix, Gtk, Gtk4LayerShell, Pango  # noqa: E402
+
+
+APP_ID = "org.waybar.WifiPanel"
+NAMESPACE = "waybar-wifi-panel"
+CARD_WIDTH = 390
+FALLBACK_RIGHT_OFFSET = 435
+FORGET_ARM_TIMEOUT_MS = 4000
+
+
+def _clear_box(box: Gtk.Box) -> None:
+    child = box.get_first_child()
+    while child is not None:
+        nxt = child.get_next_sibling()
+        box.remove(child)
+        child = nxt
+
+
+class WifiPanel(Gtk.Application):
+    def __init__(self) -> None:
+        super().__init__(application_id=APP_ID, flags=Gio.ApplicationFlags.HANDLES_COMMAND_LINE)
+        self.client = IwdClient(
+            on_change=self.on_iwd_change,
+            on_passphrase_prompt=self.on_passphrase_prompt,
+        )
+        self.executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="wifi-qr")
+        self.window: Gtk.ApplicationWindow | None = None
+        self.card_frame: Gtk.Box | None = None
+        self.session_bus: Gio.DBusConnection | None = None
+        self.keep_alive = False
+        self.stopped = False
+        self.iwd_connected = False
+
+        # UI state
+        self.busy_paths: dict[str, str] = {}  # path -> "connecting"|"disconnecting"|"forgetting"
+        self.armed_forget_path: str | None = None
+        self.forget_timer_id = 0
+        self.power_updating = False
+        self.power_busy = False
+        self.qr_loading = False
+        self.show_saved_out = False
+        self.active_prompt: PassphrasePrompt | None = None
+        self.qr_secret: str | None = None
+        self.qr_secret_revealed = False
+        self.copy_reset_timer_id = 0
+        self.last_connected_key: Any = None
+        self.last_available_key: Any = None
+
+        # Widgets
+        self.subtitle_label: Gtk.Label | None = None
+        self.power_switch: Gtk.Switch | None = None
+        self.stack: Gtk.Stack | None = None
+        self.off_notice: Gtk.Label | None = None
+        self.content_sections: Gtk.Box | None = None
+        self.passphrase_box: Gtk.Box | None = None
+        self.passphrase_title: Gtk.Label | None = None
+        self.username_entry: Gtk.Entry | None = None
+        self.password_entry: Gtk.PasswordEntry | None = None
+        self.hidden_box: Gtk.Box | None = None
+        self.hidden_entry: Gtk.Entry | None = None
+        self.connected_section: Gtk.Box | None = None
+        self.connected_badge: Gtk.Label | None = None
+        self.connected_container: Gtk.Box | None = None
+        self.connected_sep: Gtk.Separator | None = None
+        self.scan_button: Gtk.Button | None = None
+        self.scan_spinner: Gtk.Spinner | None = None
+        self.scan_btn_label: Gtk.Label | None = None
+        self.available_list: Gtk.Box | None = None
+        self.saved_toggle_btn: Gtk.Button | None = None
+        self.saved_list: Gtk.Box | None = None
+        self.error_label: Gtk.Label | None = None
+
+        # QR page widgets
+        self.qr_ssid_label: Gtk.Label | None = None
+        self.qr_meta_label: Gtk.Label | None = None
+        self.qr_picture: Gtk.Picture | None = None
+        self.qr_secret_label: Gtk.Label | None = None
+        self.qr_secret_controls: Gtk.Box | None = None
+        self.qr_reveal_btn: Gtk.Button | None = None
+        self.qr_copy_btn: Gtk.Button | None = None
+
+    def do_startup(self) -> None:
+        Gtk.Application.do_startup(self)
+
+        provider = Gtk.CssProvider()
+        style_path = resolve_style_path("wifi", _SCRIPT_DIR)
+        try:
+            provider.load_from_path(str(style_path))
+        except GLib.Error as error:
+            print(f"waybar-wifi-panel: could not load {style_path}: {error}", file=sys.stderr)
+        display = Gdk.Display.get_default()
+        if display is not None:
+            Gtk.StyleContext.add_provider_for_display(
+                display, provider, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION
+            )
+
+        for name, callback in (("toggle", self.toggle), ("close", self.dismiss)):
+            action = Gio.SimpleAction.new(name, None)
+            action.connect("activate", callback)
+            self.add_action(action)
+
+        for sig in (signal.SIGTERM, signal.SIGINT):
+            GLibUnix.signal_add(GLib.PRIORITY_DEFAULT, sig, self.stop)
+
+        Gio.bus_get(Gio.BusType.SESSION, None, self.session_bus_ready)
+
+        if self.get_flags() & Gio.ApplicationFlags.IS_SERVICE:
+            self.keep_alive = True
+            self.hold()
+
+        self.window = self.build_window()
+        self.ensure_iwd_connected()
+        self.render()
+
+    def session_bus_ready(self, _source, result) -> None:
+        try:
+            self.session_bus = Gio.bus_get_finish(result)
+            self.notification_call("RemoveInhibitor", GLib.Variant("(s)", (APP_ID,)))
+            if self.visible():
+                self.suppress_notifications()
+        except GLib.Error:
+            pass
+
+    def ensure_iwd_connected(self) -> bool:
+        if self.iwd_connected:
+            return True
+        try:
+            self.client.connect_sync()
+            self.iwd_connected = True
+            return True
+        except WifiError as error:
+            self.show_error(str(error))
+            return False
+
+    def do_command_line(self, command_line) -> int:
+        arguments = command_line.get_arguments()[1:]
+        if arguments:
+            command_line.printerr_literal(
+                "Usage: waybar-wifi-panel [--gapplication-service | --check]\n"
+            )
+            return 2
+        self.activate()
+        return 0
+
+    def visible(self) -> bool:
+        return self.window is not None and self.window.get_visible()
+
+    def toggle(self, *_args) -> None:
+        self.activate()
+
+    def do_activate(self) -> None:
+        if self.visible():
+            self.dismiss()
+            return
+        if self.qr_loading:
+            return
+        self.clear_error()
+        self.disarm_forget()
+        self.clear_qr_state()
+        if self.hidden_box is not None:
+            self.hidden_box.set_visible(False)
+        if self.stack is not None:
+            self.stack.set_visible_child_name("main")
+        if self.ensure_iwd_connected():
+            try:
+                self.client.reload_sync()
+            except WifiError as error:
+                self.show_error(str(error))
+        self.last_connected_key = None
+        self.last_available_key = None
+        self.render()
+        if self.card_frame is not None:
+            margin_start, margin_top = resolve_popup_position(CARD_WIDTH, FALLBACK_RIGHT_OFFSET)
+            self.card_frame.set_margin_start(margin_start)
+            self.card_frame.set_margin_top(margin_top)
+        assert self.window is not None
+        self.window.present()
+        self.window.add_tick_callback(self.after_first_frame)
+
+    def after_first_frame(self, *_args) -> bool:
+        GLib.idle_add(self.suppress_if_visible)
+        return GLib.SOURCE_REMOVE
+
+    # ---- Window Layout ----
+
+    def build_window(self) -> Gtk.ApplicationWindow:
+        window = Gtk.ApplicationWindow(application=self)
+        window.set_name("wifi-overlay")
+        window.set_title("Wi-Fi")
+
+        display = Gdk.Display.get_default()
+        if (
+            display is not None
+            and display.__gtype__.name == "GdkWaylandDisplay"
+            and Gtk4LayerShell.is_supported()
+        ):
+            Gtk4LayerShell.init_for_window(window)
+            Gtk4LayerShell.set_namespace(window, NAMESPACE)
+            Gtk4LayerShell.set_layer(window, Gtk4LayerShell.Layer.OVERLAY)
+            Gtk4LayerShell.set_exclusive_zone(window, 0)
+            Gtk4LayerShell.set_keyboard_mode(window, Gtk4LayerShell.KeyboardMode.EXCLUSIVE)
+            for edge in (
+                Gtk4LayerShell.Edge.TOP,
+                Gtk4LayerShell.Edge.RIGHT,
+                Gtk4LayerShell.Edge.BOTTOM,
+                Gtk4LayerShell.Edge.LEFT,
+            ):
+                Gtk4LayerShell.set_anchor(window, edge, True)
+
+        overlay = Gtk.Overlay()
+        backdrop = Gtk.Box()
+        backdrop.set_hexpand(True)
+        backdrop.set_vexpand(True)
+        outside_click = Gtk.GestureClick()
+        outside_click.connect("pressed", self.dismiss)
+        backdrop.add_controller(outside_click)
+        overlay.set_child(backdrop)
+
+        frame = Gtk.Box()
+        frame.set_name("wifi-card-frame")
+        frame.set_halign(Gtk.Align.START)
+        frame.set_valign(Gtk.Align.START)
+        frame.set_margin_top(8)
+        frame.set_margin_start(14)
+        frame.set_margin_end(14)
+        frame.set_margin_bottom(14)
+        frame.set_size_request(CARD_WIDTH, -1)
+        self.card_frame = frame
+
+        card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=14)
+        card.set_name("wifi-card")
+        card.set_hexpand(True)
+        frame.append(card)
+        overlay.add_overlay(frame)
+
+        # Header
+        header = Gtk.Box(spacing=10)
+        header.add_css_class("wifi-header")
+        title_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=3)
+        title_box.set_hexpand(True)
+        title = Gtk.Label(label="Wi-Fi", xalign=0)
+        title.add_css_class("wifi-title")
+        self.subtitle_label = Gtk.Label(label="Checking adapter…", xalign=0)
+        self.subtitle_label.add_css_class("wifi-subtitle")
+        self.subtitle_label.set_ellipsize(Pango.EllipsizeMode.END)
+        self.subtitle_label.set_max_width_chars(28)
+        title_box.append(title)
+        title_box.append(self.subtitle_label)
+        header.append(title_box)
+
+        self.power_switch = Gtk.Switch()
+        self.power_switch.set_valign(Gtk.Align.CENTER)
+        self.power_switch.add_css_class("wifi-power-switch")
+        self.power_switch.set_tooltip_text("Turn Wi-Fi on or off")
+        self.power_switch.connect("state-set", self.on_power_toggled)
+        header.append(self.power_switch)
+
+        close = Gtk.Button(label="ESC")
+        close.set_valign(Gtk.Align.CENTER)
+        close.add_css_class("escape-hint")
+        close.set_tooltip_text("Close Wi-Fi controls")
+        close.connect("clicked", self.dismiss)
+        header.append(close)
+        card.append(header)
+
+        # Stack switching between main controls and QR share page
+        self.stack = Gtk.Stack()
+        self.stack.set_transition_type(Gtk.StackTransitionType.CROSSFADE)
+        self.stack.set_transition_duration(90)
+        self.stack.set_vhomogeneous(False)
+        self.stack.add_named(self._build_main_page(), "main")
+        self.stack.add_named(self._build_qr_page(), "qr")
+        self.stack.set_visible_child_name("main")
+        card.append(self.stack)
+
+        key = Gtk.EventControllerKey()
+        key.connect("key-pressed", self.key_pressed)
+        window.add_controller(key)
+        window.connect("close-request", self.close_requested)
+        window.set_child(overlay)
+        return window
+
+    def _build_main_page(self) -> Gtk.Box:
+        page = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=13)
+
+        # Inline Passphrase Prompt (hidden unless iwd Agent requests it)
+        self.passphrase_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        self.passphrase_box.add_css_class("prompt-card")
+        self.passphrase_box.set_visible(False)
+
+        self.passphrase_title = Gtk.Label(xalign=0)
+        self.passphrase_title.add_css_class("prompt-title")
+        self.passphrase_title.set_wrap(True)
+        self.passphrase_box.append(self.passphrase_title)
+
+        self.username_entry = Gtk.Entry()
+        self.username_entry.add_css_class("prompt-entry")
+        self.username_entry.set_placeholder_text("Username")
+        self.username_entry.set_visible(False)
+        self.passphrase_box.append(self.username_entry)
+
+        self.password_entry = Gtk.PasswordEntry()
+        self.password_entry.add_css_class("prompt-entry")
+        self.password_entry.set_show_peek_icon(True)
+        self.password_entry.set_property("placeholder-text", "Wi-Fi password")
+        self.password_entry.connect("activate", self.on_passphrase_submit)
+        self.passphrase_box.append(self.password_entry)
+
+        prompt_btns = Gtk.Box(spacing=8)
+        prompt_btns.set_homogeneous(True)
+        p_cancel = Gtk.Button(label="Cancel")
+        p_cancel.add_css_class("prompt-cancel-button")
+        p_cancel.connect("clicked", self.on_passphrase_cancel)
+        prompt_btns.append(p_cancel)
+
+        p_ok = Gtk.Button(label="Connect")
+        p_ok.add_css_class("prompt-confirm-button")
+        p_ok.connect("clicked", self.on_passphrase_submit)
+        prompt_btns.append(p_ok)
+        self.passphrase_box.append(prompt_btns)
+        page.append(self.passphrase_box)
+
+        # Inline Hidden Network Prompt
+        self.hidden_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        self.hidden_box.add_css_class("prompt-card")
+        self.hidden_box.set_visible(False)
+
+        h_title = Gtk.Label(label="Join hidden network", xalign=0)
+        h_title.add_css_class("prompt-title")
+        self.hidden_box.append(h_title)
+
+        self.hidden_entry = Gtk.Entry()
+        self.hidden_entry.add_css_class("prompt-entry")
+        self.hidden_entry.set_placeholder_text("Network name (SSID)")
+        self.hidden_entry.connect("activate", self.on_hidden_submit)
+        self.hidden_box.append(self.hidden_entry)
+
+        h_btns = Gtk.Box(spacing=8)
+        h_btns.set_homogeneous(True)
+        h_cancel = Gtk.Button(label="Cancel")
+        h_cancel.add_css_class("prompt-cancel-button")
+        h_cancel.connect("clicked", self.on_hidden_cancel)
+        h_btns.append(h_cancel)
+
+        h_join = Gtk.Button(label="Join")
+        h_join.add_css_class("prompt-confirm-button")
+        h_join.connect("clicked", self.on_hidden_submit)
+        h_btns.append(h_join)
+        self.hidden_box.append(h_btns)
+        page.append(self.hidden_box)
+
+        # Adapter off notice
+        self.off_notice = Gtk.Label(
+            label="Wi-Fi is off. Turn on the switch above to scan or connect.",
+            xalign=0,
+        )
+        self.off_notice.set_wrap(True)
+        self.off_notice.set_max_width_chars(38)
+        self.off_notice.add_css_class("empty-state")
+        self.off_notice.set_visible(False)
+        page.append(self.off_notice)
+
+        # Active sections container
+        self.content_sections = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=13)
+        page.append(self.content_sections)
+
+        # Section 1: Connected Network
+        self.connected_section = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        self.connected_section.add_css_class("wifi-section")
+
+        conn_heading = Gtk.Box(spacing=8)
+        conn_icon = Gtk.Label(label="󰤨")
+        conn_icon.add_css_class("section-icon")
+        conn_icon.add_css_class("section-glyph")
+        conn_icon.set_size_request(18, -1)
+        conn_heading.append(conn_icon)
+        conn_title = Gtk.Label(label="Current network", xalign=0)
+        conn_title.add_css_class("section-title")
+        conn_title.set_hexpand(True)
+        conn_heading.append(conn_title)
+        self.connected_badge = Gtk.Label(label="", xalign=1)
+        self.connected_badge.add_css_class("section-status-mint")
+        conn_heading.append(self.connected_badge)
+        self.connected_section.append(conn_heading)
+
+        self.connected_container = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        self.connected_section.append(self.connected_container)
+        self.content_sections.append(self.connected_section)
+
+        self.connected_sep = Gtk.Separator(orientation=Gtk.Orientation.HORIZONTAL)
+        self.content_sections.append(self.connected_sep)
+
+        # Section 2: Available Networks
+        avail_section = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        avail_section.add_css_class("wifi-section")
+
+        avail_heading = Gtk.Box(spacing=8)
+        avail_icon = Gtk.Label(label="󰍉")
+        avail_icon.add_css_class("section-icon")
+        avail_icon.add_css_class("section-glyph")
+        avail_icon.set_size_request(18, -1)
+        avail_heading.append(avail_icon)
+        avail_title = Gtk.Label(label="Networks", xalign=0)
+        avail_title.add_css_class("section-title")
+        avail_title.set_hexpand(True)
+        avail_heading.append(avail_title)
+
+        self.scan_button = Gtk.Button()
+        self.scan_button.add_css_class("scan-button")
+        scan_row = Gtk.Box(spacing=6)
+        self.scan_spinner = Gtk.Spinner()
+        self.scan_spinner.set_visible(False)
+        scan_row.append(self.scan_spinner)
+        self.scan_btn_label = Gtk.Label(label="Scan")
+        scan_row.append(self.scan_btn_label)
+        self.scan_button.set_child(scan_row)
+        self.scan_button.set_tooltip_text("Scan for nearby Wi-Fi networks")
+        self.scan_button.connect("clicked", self.on_scan_clicked)
+        avail_heading.append(self.scan_button)
+        avail_section.append(avail_heading)
+
+        self.available_list = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=5)
+        avail_scroll = Gtk.ScrolledWindow()
+        avail_scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        avail_scroll.set_propagate_natural_height(True)
+        avail_scroll.set_max_content_height(242)
+        avail_scroll.set_child(self.available_list)
+        avail_section.append(avail_scroll)
+
+        # Footer links (Hidden network + Saved out-of-range toggle)
+        footer_row = Gtk.Box(spacing=10)
+        hidden_link = Gtk.Button(label="Join hidden network…")
+        hidden_link.add_css_class("subtle-link-button")
+        hidden_link.connect("clicked", self.on_open_hidden)
+        footer_row.append(hidden_link)
+
+        spacer = Gtk.Box()
+        spacer.set_hexpand(True)
+        footer_row.append(spacer)
+
+        self.saved_toggle_btn = Gtk.Button()
+        self.saved_toggle_btn.add_css_class("subtle-link-button")
+        self.saved_toggle_btn.set_visible(False)
+        self.saved_toggle_btn.connect("clicked", self.on_toggle_saved_out)
+        footer_row.append(self.saved_toggle_btn)
+        avail_section.append(footer_row)
+
+        self.saved_list = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=5)
+        self.saved_list.set_visible(False)
+        avail_section.append(self.saved_list)
+
+        self.content_sections.append(avail_section)
+
+        # Error banner
+        self.error_label = Gtk.Label(xalign=0)
+        self.error_label.set_wrap(True)
+        self.error_label.set_max_width_chars(39)
+        self.error_label.add_css_class("wifi-error")
+        self.error_label.set_visible(False)
+        page.append(self.error_label)
+
+        return page
+
+    def _build_qr_page(self) -> Gtk.Box:
+        page = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+        page.add_css_class("qr-page")
+
+        top_bar = Gtk.Box(spacing=10)
+        back_btn = Gtk.Button()
+        back_btn.add_css_class("back-button")
+        back_row = Gtk.Box(spacing=5)
+        back_row.append(Gtk.Label(label="←"))
+        back_row.append(Gtk.Label(label="Back"))
+        back_btn.set_child(back_row)
+        back_btn.connect("clicked", self.on_qr_back)
+        top_bar.append(back_btn)
+
+        info_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+        info_box.set_hexpand(True)
+        info_box.set_valign(Gtk.Align.CENTER)
+        self.qr_ssid_label = Gtk.Label(label="", xalign=0)
+        self.qr_ssid_label.set_ellipsize(Pango.EllipsizeMode.END)
+        self.qr_ssid_label.set_max_width_chars(24)
+        self.qr_ssid_label.add_css_class("qr-ssid")
+        self.qr_meta_label = Gtk.Label(label="", xalign=0)
+        self.qr_meta_label.add_css_class("qr-meta")
+        info_box.append(self.qr_ssid_label)
+        info_box.append(self.qr_meta_label)
+        top_bar.append(info_box)
+        page.append(top_bar)
+
+        qr_surface = Gtk.Box()
+        qr_surface.add_css_class("qr-surface")
+        qr_surface.set_halign(Gtk.Align.CENTER)
+        self.qr_picture = Gtk.Picture()
+        self.qr_picture.set_can_shrink(False)
+        self.qr_picture.set_halign(Gtk.Align.CENTER)
+        self.qr_picture.set_valign(Gtk.Align.CENTER)
+        qr_surface.append(self.qr_picture)
+        page.append(qr_surface)
+
+        caption = Gtk.Label(label="Scan with your phone camera to join", xalign=0.5)
+        caption.add_css_class("qr-caption")
+        page.append(caption)
+
+        self.qr_secret_label = Gtk.Label(label="", xalign=0.5)
+        self.qr_secret_label.add_css_class("qr-secret-pill")
+        self.qr_secret_label.set_selectable(True)
+        self.qr_secret_label.set_wrap(True)
+        self.qr_secret_label.set_max_width_chars(34)
+        self.qr_secret_label.set_visible(False)
+        page.append(self.qr_secret_label)
+
+        self.qr_secret_controls = Gtk.Box(spacing=8)
+        self.qr_secret_controls.set_homogeneous(True)
+        self.qr_reveal_btn = Gtk.Button(label="Show password")
+        self.qr_reveal_btn.add_css_class("action-pill")
+        self.qr_reveal_btn.add_css_class("connect")
+        self.qr_reveal_btn.connect("clicked", self.on_qr_toggle_secret)
+        self.qr_secret_controls.append(self.qr_reveal_btn)
+
+        self.qr_copy_btn = Gtk.Button(label="Copy password")
+        self.qr_copy_btn.add_css_class("action-pill")
+        self.qr_copy_btn.add_css_class("connect")
+        self.qr_copy_btn.connect("clicked", self.on_qr_copy_secret)
+        self.qr_secret_controls.append(self.qr_copy_btn)
+        page.append(self.qr_secret_controls)
+
+        return page
+
+    # ---- Rendering ----
+
+    def on_iwd_change(self) -> None:
+        if self.stopped:
+            return
+        if self.visible():
+            self.render()
+
+    def render(self, snapshot: WifiSnapshot | None = None) -> None:
+        if self.window is None:
+            return
+        if snapshot is not None:
+            snap = snapshot
+        else:
+            snap = (
+                self.client.snapshot()
+                if self.iwd_connected
+                else WifiSnapshot(None, None, (), ())
+            )
+        device = snap.device
+
+        assert self.subtitle_label is not None
+        assert self.power_switch is not None
+        assert self.off_notice is not None
+        assert self.content_sections is not None
+
+        self.power_updating = True
+        try:
+            if device is None:
+                self.subtitle_label.set_label("No Wi-Fi adapter")
+                self.power_switch.set_sensitive(False)
+                self.power_switch.set_active(False)
+                self.power_switch.set_state(False)
+                self.off_notice.set_label("No Wi-Fi adapter was detected by iwd.")
+                self.off_notice.set_visible(True)
+                self.content_sections.set_visible(False)
+                return
+
+            self.power_switch.set_sensitive(not self.power_busy)
+            self.power_switch.set_active(device.powered)
+            self.power_switch.set_state(device.powered)
+
+            if not device.powered:
+                self.subtitle_label.set_label(f"Off · {device.name}")
+                self.off_notice.set_label(
+                    "Wi-Fi is off. Turn on the switch above to scan or connect."
+                )
+                self.off_notice.set_visible(True)
+                self.content_sections.set_visible(False)
+                self._update_scan_button(False)
+                return
+
+            self.off_notice.set_visible(False)
+            self.content_sections.set_visible(True)
+
+            if device.scanning:
+                self.subtitle_label.set_label(f"Scanning… · {device.name}")
+            elif snap.connected is not None:
+                parts = [device.name]
+                if device.ip_address:
+                    parts.append(device.ip_address)
+                self.subtitle_label.set_label(" · ".join(parts))
+            elif device.state == "connecting":
+                self.subtitle_label.set_label(f"Connecting… · {device.name}")
+            else:
+                self.subtitle_label.set_label(f"Disconnected · {device.name}")
+
+            self._update_scan_button(device.scanning)
+            self._render_connected(snap)
+            self._render_available(snap)
+        finally:
+            self.power_updating = False
+
+    def _update_scan_button(self, scanning: bool) -> None:
+        assert self.scan_button is not None
+        assert self.scan_spinner is not None
+        assert self.scan_btn_label is not None
+        if scanning:
+            self.scan_button.add_css_class("scanning")
+            self.scan_spinner.set_visible(True)
+            self.scan_spinner.start()
+            self.scan_btn_label.set_label("Scanning")
+            self.scan_button.set_sensitive(False)
+        else:
+            self.scan_button.remove_css_class("scanning")
+            self.scan_spinner.stop()
+            self.scan_spinner.set_visible(False)
+            self.scan_btn_label.set_label("Scan")
+            self.scan_button.set_sensitive(True)
+
+    def _render_connected(self, snap: WifiSnapshot) -> None:
+        assert self.connected_section is not None
+        assert self.connected_badge is not None
+        assert self.connected_container is not None
+        assert self.connected_sep is not None
+
+        conn = snap.connected
+        dev = snap.device
+        if conn is None or dev is None:
+            self.connected_section.set_visible(False)
+            self.connected_sep.set_visible(False)
+            self.last_connected_key = None
+            return
+
+        self.connected_section.set_visible(True)
+        self.connected_sep.set_visible(True)
+
+        band = format_frequency_band(dev.frequency_mhz)
+        gen = format_wifi_generation(dev.rx_mode)
+        badge_parts = [p for p in (gen, band) if p]
+        self.connected_badge.set_label(" · ".join(badge_parts) if badge_parts else "Connected")
+
+        busy = self.busy_paths.get(dev.path) or (
+            self.busy_paths.get(conn.known_path) if conn.known_path else None
+        )
+        armed = conn.known_path is not None and self.armed_forget_path == conn.known_path
+        render_key = (
+            conn.path,
+            conn.name,
+            conn.net_type,
+            conn.signal_percent,
+            dev.security_label,
+            dev.ip_address,
+            busy,
+            armed,
+            self.qr_loading,
+        )
+        if render_key == self.last_connected_key:
+            return
+        self.last_connected_key = render_key
+
+        _clear_box(self.connected_container)
+
+        card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+        card.add_css_class("network-row")
+        card.add_css_class("connected")
+
+        top = Gtk.Box(spacing=10)
+        glyph = Gtk.Label(label=conn.signal_glyph)
+        glyph.set_size_request(24, -1)
+        glyph.set_valign(Gtk.Align.CENTER)
+        glyph.add_css_class("network-icon")
+        glyph.add_css_class("network-glyph")
+        glyph.add_css_class("connected")
+        top.append(glyph)
+
+        text_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+        text_box.set_hexpand(True)
+        name_lbl = Gtk.Label(label=conn.name, xalign=0)
+        name_lbl.set_ellipsize(Pango.EllipsizeMode.END)
+        name_lbl.set_max_width_chars(24)
+        name_lbl.add_css_class("network-name")
+        name_lbl.set_tooltip_text(conn.name)
+        text_box.append(name_lbl)
+
+        meta_parts = [format_security_type(conn.net_type, dev.security_label)]
+        if conn.signal_percent is not None:
+            meta_parts.append(f"{conn.signal_percent}%")
+        if busy == "disconnecting":
+            detail_str = "Disconnecting…"
+        elif busy == "forgetting":
+            detail_str = "Forgetting…"
+        else:
+            detail_str = " · ".join(meta_parts)
+        detail_lbl = Gtk.Label(label=detail_str, xalign=0)
+        detail_lbl.add_css_class("network-detail")
+        if not busy:
+            detail_lbl.add_css_class("connected")
+        text_box.append(detail_lbl)
+        top.append(text_box)
+        card.append(top)
+
+        # Action row: QR share + Disconnect + Forget
+        actions = Gtk.Box(spacing=6)
+
+        qr_btn = Gtk.Button()
+        qr_btn.add_css_class("action-pill")
+        qr_btn.add_css_class("qr")
+        qr_inner = Gtk.Box(spacing=6)
+        qr_glyph = Gtk.Label(label="󰐲")
+        qr_glyph.add_css_class("qr-btn-glyph")
+        qr_inner.append(qr_glyph)
+        qr_inner.append(Gtk.Label(label="Share QR"))
+        qr_btn.set_child(qr_inner)
+        if conn.net_type == "8021x":
+            qr_btn.set_sensitive(False)
+            qr_btn.set_tooltip_text("QR sharing is not available for WPA-Enterprise networks")
+        else:
+            qr_btn.set_sensitive(busy is None and not self.qr_loading)
+            qr_btn.set_tooltip_text("Show Wi-Fi QR code to share with phones and other devices")
+            qr_btn.connect("clicked", self.on_qr_clicked, conn.name, conn.net_type, dev.security_label)
+        actions.append(qr_btn)
+
+        spacer = Gtk.Box()
+        spacer.set_hexpand(True)
+        actions.append(spacer)
+
+        if not armed:
+            disc_btn = Gtk.Button()
+            disc_btn.add_css_class("action-pill")
+            disc_btn.add_css_class("disconnect")
+            if busy in ("disconnecting", "forgetting"):
+                s = Gtk.Spinner()
+                s.start()
+                disc_btn.set_child(s)
+                disc_btn.set_sensitive(False)
+            else:
+                disc_btn.set_label("Disconnect")
+                disc_btn.connect("clicked", self.on_disconnect_clicked, dev.path)
+            actions.append(disc_btn)
+
+        if conn.known_path is not None:
+            forget_btn = Gtk.Button()
+            forget_btn.add_css_class("forget-button")
+            if armed:
+                forget_btn.set_label("Forget?")
+                forget_btn.add_css_class("armed")
+                forget_btn.set_tooltip_text("Click again to forget this saved network")
+            else:
+                trash = Gtk.Image.new_from_icon_name("user-trash-symbolic")
+                trash.set_pixel_size(14)
+                forget_btn.set_child(trash)
+                forget_btn.set_tooltip_text("Forget saved network")
+            forget_btn.set_sensitive(busy is None)
+            forget_btn.connect("clicked", self.on_forget_clicked, conn.known_path)
+            actions.append(forget_btn)
+
+        card.append(actions)
+        self.connected_container.append(card)
+
+    def _render_available(self, snap: WifiSnapshot) -> None:
+        assert self.available_list is not None
+        assert self.saved_toggle_btn is not None
+        assert self.saved_list is not None
+
+        if snap.saved_out_of_range:
+            count = len(snap.saved_out_of_range)
+            label = (
+                f"Hide {count} saved"
+                if self.show_saved_out
+                else f"Saved ({count})"
+            )
+            self.saved_toggle_btn.set_label(label)
+            self.saved_toggle_btn.set_visible(True)
+        else:
+            self.saved_toggle_btn.set_visible(False)
+            self.show_saved_out = False
+
+        render_key = (
+            tuple(
+                (
+                    n.path,
+                    n.name,
+                    n.net_type,
+                    n.is_saved,
+                    n.signal_percent,
+                    self.busy_paths.get(n.path),
+                    self.busy_paths.get(n.known_path) if n.known_path else None,
+                    self.armed_forget_path == n.known_path if n.known_path else False,
+                )
+                for n in snap.available
+            ),
+            self.show_saved_out,
+            tuple(
+                (
+                    s.path,
+                    s.name,
+                    self.busy_paths.get(s.path),
+                    self.armed_forget_path == s.path,
+                )
+                for s in snap.saved_out_of_range
+            ),
+        )
+        if render_key == self.last_available_key:
+            return
+        self.last_available_key = render_key
+
+        _clear_box(self.available_list)
+        if not snap.available:
+            hint = Gtk.Label(
+                label="No other networks in range. Click Scan to refresh.",
+                xalign=0,
+            )
+            hint.set_wrap(True)
+            hint.set_max_width_chars(38)
+            hint.add_css_class("empty-state")
+            self.available_list.append(hint)
+        else:
+            for net in snap.available:
+                self.available_list.append(self._build_available_row(net))
+
+        _clear_box(self.saved_list)
+        self.saved_list.set_visible(self.show_saved_out and bool(snap.saved_out_of_range))
+        if self.show_saved_out:
+            for saved in snap.saved_out_of_range:
+                self.saved_list.append(self._build_saved_only_row(saved))
+
+    def _build_available_row(self, net: WifiNetwork) -> Gtk.Box:
+        busy = self.busy_paths.get(net.path) or (
+            self.busy_paths.get(net.known_path) if net.known_path else None
+        )
+        any_connecting = any(v == "connecting" for v in self.busy_paths.values())
+        armed = net.known_path is not None and self.armed_forget_path == net.known_path
+
+        row = Gtk.Box(spacing=10)
+        row.add_css_class("network-row")
+        row.add_css_class("saved" if net.is_saved else "nearby")
+
+        glyph = Gtk.Label(label=net.signal_glyph)
+        glyph.set_size_request(24, -1)
+        glyph.set_valign(Gtk.Align.CENTER)
+        glyph.add_css_class("network-icon")
+        glyph.add_css_class("network-glyph")
+        row.append(glyph)
+
+        text_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+        text_box.set_hexpand(True)
+        text_box.set_valign(Gtk.Align.CENTER)
+
+        name_lbl = Gtk.Label(label=net.name, xalign=0)
+        name_lbl.set_ellipsize(Pango.EllipsizeMode.END)
+        name_lbl.set_max_width_chars(20)
+        name_lbl.add_css_class("network-name")
+        name_lbl.set_tooltip_text(net.name)
+        text_box.append(name_lbl)
+
+        if busy == "connecting":
+            detail_str = "Connecting…"
+        elif busy == "forgetting":
+            detail_str = "Forgetting…"
+        else:
+            parts: list[str] = []
+            if net.is_saved:
+                parts.append("Saved")
+            else:
+                parts.append("Open" if net.net_type == "open" else "Secured")
+            if net.signal_percent is not None:
+                parts.append(f"{net.signal_percent}%")
+            detail_str = " · ".join(parts)
+
+        detail_lbl = Gtk.Label(label=detail_str, xalign=0)
+        detail_lbl.add_css_class("network-detail")
+        text_box.append(detail_lbl)
+        row.append(text_box)
+
+        controls = Gtk.Box(spacing=6)
+        controls.set_valign(Gtk.Align.CENTER)
+
+        if not armed:
+            btn = Gtk.Button()
+            btn.add_css_class("action-pill")
+            btn.add_css_class("connect")
+            if busy in ("connecting", "forgetting"):
+                s = Gtk.Spinner()
+                s.start()
+                btn.set_child(s)
+                btn.set_sensitive(False)
+            else:
+                btn.set_label("Connect")
+                btn.set_sensitive(not any_connecting)
+                btn.connect("clicked", self.on_connect_clicked, net.path)
+            controls.append(btn)
+
+        if net.known_path is not None:
+            forget_btn = Gtk.Button()
+            forget_btn.add_css_class("forget-button")
+            if armed:
+                forget_btn.set_label("Forget?")
+                forget_btn.add_css_class("armed")
+                forget_btn.set_tooltip_text("Click again to forget this saved network")
+            else:
+                trash = Gtk.Image.new_from_icon_name("user-trash-symbolic")
+                trash.set_pixel_size(14)
+                forget_btn.set_child(trash)
+                forget_btn.set_tooltip_text("Forget saved network")
+            forget_btn.set_sensitive(busy is None)
+            forget_btn.connect("clicked", self.on_forget_clicked, net.known_path)
+            controls.append(forget_btn)
+
+        row.append(controls)
+        return row
+
+    def _build_saved_only_row(self, saved: SavedOnlyNetwork) -> Gtk.Box:
+        busy = self.busy_paths.get(saved.path)
+        armed = self.armed_forget_path == saved.path
+
+        row = Gtk.Box(spacing=10)
+        row.add_css_class("network-row")
+        row.add_css_class("nearby")
+
+        glyph = Gtk.Label(label="󰤮")
+        glyph.set_size_request(24, -1)
+        glyph.set_valign(Gtk.Align.CENTER)
+        glyph.add_css_class("network-icon")
+        glyph.add_css_class("network-glyph")
+        glyph.add_css_class("dim")
+        row.append(glyph)
+
+        text_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+        text_box.set_hexpand(True)
+        name_lbl = Gtk.Label(label=saved.name, xalign=0)
+        name_lbl.set_ellipsize(Pango.EllipsizeMode.END)
+        name_lbl.set_max_width_chars(22)
+        name_lbl.add_css_class("network-name")
+        text_box.append(name_lbl)
+
+        detail_lbl = Gtk.Label(
+            label="Forgetting…" if busy == "forgetting" else "Saved · Out of range",
+            xalign=0,
+        )
+        detail_lbl.add_css_class("network-detail")
+        text_box.append(detail_lbl)
+        row.append(text_box)
+
+        forget_btn = Gtk.Button()
+        forget_btn.set_valign(Gtk.Align.CENTER)
+        forget_btn.add_css_class("forget-button")
+        if armed:
+            forget_btn.set_label("Forget?")
+            forget_btn.add_css_class("armed")
+        else:
+            trash = Gtk.Image.new_from_icon_name("user-trash-symbolic")
+            trash.set_pixel_size(14)
+            forget_btn.set_child(trash)
+            forget_btn.set_tooltip_text("Forget saved network")
+        forget_btn.set_sensitive(busy is None)
+        forget_btn.connect("clicked", self.on_forget_clicked, saved.path)
+        row.append(forget_btn)
+        return row
+
+    # ---- User Actions ----
+
+    def on_power_toggled(self, switch: Gtk.Switch, state: bool) -> bool:
+        if self.power_updating or self.power_busy:
+            return True
+        snap = self.client.snapshot()
+        if snap.device is None:
+            return True
+        self.clear_error()
+        self.disarm_forget()
+        self.power_busy = True
+        switch.set_sensitive(False)
+
+        def done(error: str | None) -> None:
+            self.power_busy = False
+            if error:
+                self.show_error(error)
+            self.render()
+
+        self.client.set_powered(snap.device.path, state, done)
+        return True
+
+    def on_scan_clicked(self, *_args) -> None:
+        self.clear_error()
+        self.disarm_forget()
+        snap = self.client.snapshot()
+        if snap.device is None or not snap.device.powered:
+            return
+
+        def done(error: str | None) -> None:
+            if error:
+                self.show_error(error)
+            self.render()
+
+        self.client.scan(snap.device.path, done)
+
+    def on_connect_clicked(self, _btn, network_path: str) -> None:
+        self.clear_error()
+        self.disarm_forget()
+        if self.hidden_box is not None:
+            self.hidden_box.set_visible(False)
+        self.busy_paths[network_path] = "connecting"
+        self.render()
+
+        def done(error: str | None) -> None:
+            self.busy_paths.pop(network_path, None)
+            if error:
+                self.show_error(error)
+            self.render()
+
+        self.client.connect_network(network_path, done)
+
+    def on_disconnect_clicked(self, _btn, station_path: str) -> None:
+        self.clear_error()
+        self.disarm_forget()
+        self.busy_paths[station_path] = "disconnecting"
+        self.render()
+
+        def done(error: str | None) -> None:
+            self.busy_paths.pop(station_path, None)
+            if error:
+                self.show_error(error)
+            self.render()
+
+        self.client.disconnect_station(station_path, done)
+
+    def on_forget_clicked(self, _btn, known_path: str) -> None:
+        self.clear_error()
+        if self.armed_forget_path != known_path:
+            self.disarm_forget()
+            self.armed_forget_path = known_path
+            self.forget_timer_id = GLib.timeout_add(
+                FORGET_ARM_TIMEOUT_MS, self._on_forget_timeout
+            )
+            self.render()
+            return
+
+        self.disarm_forget()
+        self.busy_paths[known_path] = "forgetting"
+        self.render()
+
+        def done(error: str | None) -> None:
+            self.busy_paths.pop(known_path, None)
+            if error:
+                self.show_error(error)
+            self.render()
+
+        self.client.forget_known_network(known_path, done)
+
+    def _on_forget_timeout(self) -> bool:
+        self.forget_timer_id = 0
+        self.armed_forget_path = None
+        if self.visible():
+            self.render()
+        return GLib.SOURCE_REMOVE
+
+    def disarm_forget(self) -> None:
+        if self.forget_timer_id:
+            GLib.source_remove(self.forget_timer_id)
+            self.forget_timer_id = 0
+        self.armed_forget_path = None
+
+    def on_toggle_saved_out(self, *_args) -> None:
+        self.show_saved_out = not self.show_saved_out
+        self.last_available_key = None
+        self.render()
+
+    # ---- Hidden Network ----
+
+    def on_open_hidden(self, *_args) -> None:
+        self.clear_error()
+        self.disarm_forget()
+        if self.hidden_box is not None and self.hidden_entry is not None:
+            showing = not self.hidden_box.get_visible()
+            self.hidden_box.set_visible(showing)
+            if showing:
+                self.hidden_entry.set_text("")
+                GLib.idle_add(self.hidden_entry.grab_focus)
+
+    def on_hidden_cancel(self, *_args) -> None:
+        if self.hidden_box is not None:
+            self.hidden_box.set_visible(False)
+
+    def on_hidden_submit(self, *_args) -> None:
+        if self.hidden_entry is None or self.hidden_box is None:
+            return
+        ssid = self.hidden_entry.get_text().strip()
+        if not ssid:
+            return
+        snap = self.client.snapshot()
+        if snap.device is None:
+            return
+        self.hidden_box.set_visible(False)
+        self.clear_error()
+        marker = f"hidden:{ssid}"
+        self.busy_paths[marker] = "connecting"
+        self.render()
+
+        def done(error: str | None) -> None:
+            self.busy_paths.pop(marker, None)
+            if error:
+                self.show_error(error)
+            self.render()
+
+        self.client.connect_hidden_network(snap.device.path, ssid, done)
+
+    # ---- iwd Agent Passphrase Prompt ----
+
+    def on_passphrase_prompt(self, prompt: PassphrasePrompt | None) -> None:
+        self.active_prompt = prompt
+        assert self.passphrase_box is not None
+        assert self.passphrase_title is not None
+        assert self.username_entry is not None
+        assert self.password_entry is not None
+
+        if prompt is None:
+            self.passphrase_box.set_visible(False)
+            self.username_entry.set_text("")
+            self.password_entry.set_text("")
+            return
+
+        self.passphrase_title.set_label(f"Password for {prompt.network_name}")
+        is_user_pass = prompt.kind == "user_pass"
+        self.username_entry.set_visible(is_user_pass)
+        self.username_entry.set_text("")
+        self.password_entry.set_text("")
+        self.passphrase_box.set_visible(True)
+        GLib.idle_add((self.username_entry if is_user_pass else self.password_entry).grab_focus)
+
+    def on_passphrase_submit(self, *_args) -> None:
+        prompt = self.active_prompt
+        if prompt is None or self.password_entry is None or self.username_entry is None:
+            return
+        secret = self.password_entry.get_text()
+        username = self.username_entry.get_text() if self.username_entry.get_visible() else ""
+        if not secret:
+            return
+        prompt.respond(True, secret, username)
+
+    def on_passphrase_cancel(self, *_args) -> None:
+        prompt = self.active_prompt
+        if prompt is not None:
+            prompt.respond(False, "", "")
+
+    # ---- QR Sharing View ----
+
+    def on_qr_clicked(self, _btn, ssid: str, net_type: str, security_label: str) -> None:
+        if self.qr_loading:
+            return
+        self.clear_error()
+        self.disarm_forget()
+
+        if net_type == "open":
+            self._show_qr_page(
+                {"ssid": ssid, "security": "open", "secret": "", "hidden": False, "is_hex_psk": False},
+                security_label,
+            )
+            return
+
+        # Hide our Layer.OVERLAY / KeyboardMode.EXCLUSIVE surface before invoking
+        # pkexec so the Polkit authentication agent receives keyboard focus cleanly.
+        self.qr_loading = True
+        if self.window is not None:
+            self.window.set_visible(False)
+        self.notification_call("RemoveInhibitor", GLib.Variant("(s)", (APP_ID,)))
+
+        future = self.executor.submit(fetch_qr_credential_via_pkexec, ssid, net_type)
+
+        def done(fut) -> None:
+            try:
+                data, error, canceled = fut.result()
+            except Exception as exc:
+                data, error, canceled = None, str(exc), False
+            if not self.stopped:
+                GLib.idle_add(self._on_qr_loaded, data, error, canceled, security_label)
+
+        future.add_done_callback(done)
+
+    def _on_qr_loaded(
+        self,
+        data: dict[str, object] | None,
+        error: str | None,
+        canceled: bool,
+        security_label: str,
+    ) -> bool:
+        self.qr_loading = False
+        if self.stopped or self.window is None:
+            return GLib.SOURCE_REMOVE
+
+        if data is not None and error is None:
+            self._show_qr_page(data, security_label)
+        else:
+            if self.stack is not None:
+                self.stack.set_visible_child_name("main")
+            if error and not canceled:
+                self.show_error(error)
+
+        self.window.present()
+        self.window.add_tick_callback(self.after_first_frame)
+        return GLib.SOURCE_REMOVE
+
+    def _show_qr_page(self, data: dict[str, object], security_label: str) -> None:
+        assert self.qr_ssid_label is not None
+        assert self.qr_meta_label is not None
+        assert self.qr_picture is not None
+        assert self.qr_secret_label is not None
+        assert self.qr_secret_controls is not None
+        assert self.qr_reveal_btn is not None
+        assert self.qr_copy_btn is not None
+        assert self.stack is not None
+
+        ssid = str(data["ssid"])
+        security = str(data["security"])
+        secret = str(data.get("secret", ""))
+        hidden = bool(data.get("hidden", False))
+        is_hex = bool(data.get("is_hex_psk", False))
+
+        payload = build_wifi_qr_payload(ssid, security, secret, hidden=hidden)
+        matrix = encode_qr(payload)
+        w, h, rgba = render_qr_rgba(matrix, target_px=216, quiet_modules=4)
+        texture = Gdk.MemoryTexture.new(
+            w, h, Gdk.MemoryFormat.R8G8B8A8, GLib.Bytes.new(rgba), w * 4
+        )
+        self.qr_picture.set_paintable(texture)
+        self.qr_picture.set_size_request(w, h)
+
+        self.qr_ssid_label.set_label(ssid)
+        meta_parts = [format_security_type(security, security_label)]
+        if hidden:
+            meta_parts.append("Hidden")
+        if is_hex:
+            meta_parts.append("PSK hex")
+        self.qr_meta_label.set_label(" · ".join(meta_parts))
+
+        self.qr_secret = secret if secret else None
+        self.qr_secret_revealed = False
+        self.qr_secret_label.set_label("")
+        self.qr_secret_label.set_visible(False)
+        self.qr_reveal_btn.set_label("Show password")
+        self.qr_copy_btn.set_label("Copy password")
+        self.qr_secret_controls.set_visible(bool(secret))
+
+        self.stack.set_visible_child_name("qr")
+
+    def on_qr_back(self, *_args) -> None:
+        self.clear_qr_state()
+        if self.stack is not None:
+            self.stack.set_visible_child_name("main")
+
+    def on_qr_toggle_secret(self, *_args) -> None:
+        if not self.qr_secret or self.qr_secret_label is None or self.qr_reveal_btn is None:
+            return
+        self.qr_secret_revealed = not self.qr_secret_revealed
+        if self.qr_secret_revealed:
+            self.qr_secret_label.set_label(self.qr_secret)
+            self.qr_secret_label.set_visible(True)
+            self.qr_reveal_btn.set_label("Hide password")
+        else:
+            self.qr_secret_label.set_label("")
+            self.qr_secret_label.set_visible(False)
+            self.qr_reveal_btn.set_label("Show password")
+
+    def on_qr_copy_secret(self, *_args) -> None:
+        if not self.qr_secret or self.qr_copy_btn is None:
+            return
+        display = Gdk.Display.get_default()
+        if display is not None:
+            display.get_clipboard().set(self.qr_secret)
+            self.qr_copy_btn.set_label("Copied!")
+            if self.copy_reset_timer_id:
+                GLib.source_remove(self.copy_reset_timer_id)
+            self.copy_reset_timer_id = GLib.timeout_add(1800, self._reset_copy_label)
+
+    def _reset_copy_label(self) -> bool:
+        self.copy_reset_timer_id = 0
+        if self.qr_copy_btn is not None:
+            self.qr_copy_btn.set_label("Copy password")
+        return GLib.SOURCE_REMOVE
+
+    def clear_qr_state(self) -> None:
+        if self.copy_reset_timer_id:
+            GLib.source_remove(self.copy_reset_timer_id)
+            self.copy_reset_timer_id = 0
+        self.qr_secret = None
+        self.qr_secret_revealed = False
+        if self.qr_picture is not None:
+            self.qr_picture.set_paintable(None)
+        if self.qr_secret_label is not None:
+            self.qr_secret_label.set_label("")
+            self.qr_secret_label.set_visible(False)
+
+    # ---- Errors, Lifecycle, SwayNC Coordination ----
+
+    def show_error(self, text: str) -> None:
+        if self.error_label is not None:
+            self.error_label.set_label(text)
+            self.error_label.set_visible(True)
+
+    def clear_error(self) -> None:
+        if self.error_label is not None:
+            self.error_label.set_visible(False)
+
+    def key_pressed(self, _controller, keyval, _keycode, _state) -> bool:
+        if keyval == Gdk.KEY_Escape:
+            if self.stack is not None and self.stack.get_visible_child_name() == "qr":
+                self.on_qr_back()
+                return True
+            if self.active_prompt is not None:
+                self.on_passphrase_cancel()
+                return True
+            if self.hidden_box is not None and self.hidden_box.get_visible():
+                self.hidden_box.set_visible(False)
+                return True
+            if self.armed_forget_path is not None:
+                self.disarm_forget()
+                self.render()
+                return True
+            self.dismiss()
+            return True
+        return False
+
+    def close_requested(self, *_args) -> bool:
+        self.dismiss()
+        return True
+
+    def dismiss(self, *_args) -> None:
+        self.disarm_forget()
+        self.clear_qr_state()
+        self.client.cancel_pending_prompt()
+        self.client.unregister_agent()
+        if self.hidden_box is not None:
+            self.hidden_box.set_visible(False)
+        if self.stack is not None:
+            self.stack.set_visible_child_name("main")
+        if self.window is not None:
+            self.window.set_visible(False)
+        self.notification_call("RemoveInhibitor", GLib.Variant("(s)", (APP_ID,)))
+        if not self.keep_alive:
+            self.quit()
+
+    def notification_call(self, method: str, parameters=None, wait: bool = False) -> None:
+        if self.session_bus is None:
+            return
+        if wait:
+            try:
+                self.session_bus.call_sync(
+                    "org.erikreider.swaync.cc",
+                    "/org/erikreider/swaync/cc",
+                    "org.erikreider.swaync.cc",
+                    method,
+                    parameters,
+                    None,
+                    Gio.DBusCallFlags.NO_AUTO_START,
+                    750,
+                    None,
+                )
+            except GLib.Error:
+                pass
+            return
+        self.session_bus.call(
+            "org.erikreider.swaync.cc",
+            "/org/erikreider/swaync/cc",
+            "org.erikreider.swaync.cc",
+            method,
+            parameters,
+            None,
+            Gio.DBusCallFlags.NO_AUTO_START,
+            750,
+            None,
+            self.notification_finished,
+        )
+
+    @staticmethod
+    def notification_finished(bus, result) -> None:
+        try:
+            bus.call_finish(result)
+        except GLib.Error:
+            pass
+
+    def suppress_if_visible(self) -> bool:
+        if self.visible():
+            self.suppress_notifications()
+        return GLib.SOURCE_REMOVE
+
+    def suppress_notifications(self) -> None:
+        self.notification_call("AddInhibitor", GLib.Variant("(s)", (APP_ID,)))
+        self.notification_call("HideAllNotifications")
+        self.notification_call("SetVisibility", GLib.Variant("(b)", (False,)))
+
+    def stop(self) -> bool:
+        self.dismiss()
+        self.quit()
+        return GLib.SOURCE_REMOVE
+
+    def do_shutdown(self) -> None:
+        self.stopped = True
+        self.disarm_forget()
+        self.clear_qr_state()
+        self.client.shutdown()
+        self.executor.shutdown(wait=False)
+        self.notification_call("RemoveInhibitor", GLib.Variant("(s)", (APP_ID,)), wait=True)
+        Gtk.Application.do_shutdown(self)
+
+
+if __name__ == "__main__":
+    raise SystemExit(WifiPanel().run(sys.argv))

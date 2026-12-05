@@ -1,0 +1,387 @@
+@define-color bt_bg rgba(17, 17, 27, 0.88);
+@define-color bt_text #ffffff;
+@define-color bt_muted rgba(255, 255, 255, 0.56);
+@define-color bt_cyan #33ccff;
+@define-color bt_mint #00ff99;
+@define-color bt_amber #ffcc66;
+@define-color bt_red #ff6666;
+
+* {
+  font-family: "JetBrainsMono Nerd Font", monospace;
+  font-size: 12px;
+}
+
+window#bt-overlay {
+  background: transparent;
+}
+
+#bt-card-frame {
+  background: transparent;
+  border: 2px solid transparent;
+  border-image-source: url("../common/gradient-border.svg");
+  border-image-slice: 14;
+  border-image-width: 14px;
+  border-image-repeat: stretch;
+  border-radius: 15px;
+  box-shadow: 0 18px 42px rgba(0, 0, 0, 0.38), 0 6px 16px rgba(0, 0, 0, 0.24);
+}
+
+#bt-card {
+  color: @bt_text;
+  background: @bt_bg;
+  border-radius: 13px;
+  padding: 17px;
+}
+
+.bt-title {
+  font-size: 17px;
+  font-weight: 700;
+}
+
+.bt-subtitle {
+  color: @bt_muted;
+  font-size: 11px;
+  font-weight: 400;
+}
+
+button {
+  background-image: none;
+  box-shadow: none;
+  text-shadow: none;
+  transition: background-color 80ms ease, border-color 80ms ease, color 80ms ease;
+}
+
+button:focus-visible {
+  outline: 1px solid rgba(0, 255, 153, 0.7);
+  outline-offset: 2px;
+}
+
+button.escape-hint {
+  color: rgba(51, 204, 255, 0.78);
+  background: rgba(51, 204, 255, 0.08);
+  border: 1px solid rgba(51, 204, 255, 0.22);
+  border-radius: 6px;
+  min-height: 25px;
+  padding: 2px 7px;
+  font-size: 9px;
+  font-weight: 600;
+}
+
+button.escape-hint:hover {
+  color: @bt_mint;
+  background: rgba(0, 255, 153, 0.07);
+  border-color: rgba(0, 255, 153, 0.28);
+}
+
+switch.bt-power-switch {
+  background: rgba(255, 255, 255, 0.12);
+  border: 1px solid rgba(255, 255, 255, 0.18);
+  border-radius: 11px;
+  min-width: 38px;
+  min-height: 20px;
+  padding: 1px;
+}
+
+switch.bt-power-switch:checked {
+  background: rgba(0, 255, 153, 0.34);
+  border-color: rgba(0, 255, 153, 0.65);
+}
+
+switch.bt-power-switch slider {
+  background: #ffffff;
+  border-radius: 50%;
+  min-width: 16px;
+  min-height: 16px;
+  margin: 1px;
+}
+
+.section-icon {
+  color: @bt_cyan;
+}
+
+.section-glyph {
+  font-size: 16px;
+  font-weight: 400;
+}
+
+.device-glyph {
+  font-size: 18px;
+  font-weight: 400;
+}
+
+.section-title {
+  color: @bt_text;
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.section-status-mint {
+  color: @bt_mint;
+  font-size: 10px;
+  font-weight: 600;
+}
+
+separator {
+  min-height: 1px;
+  background: rgba(51, 204, 255, 0.15);
+}
+
+/* Device cards */
+.device-row {
+  background: rgba(255, 255, 255, 0.035);
+  border: 1px solid rgba(51, 204, 255, 0.16);
+  border-radius: 9px;
+  padding: 9px 10px;
+}
+
+.device-row.connected {
+  background: rgba(0, 255, 153, 0.065);
+  border-color: rgba(0, 255, 153, 0.28);
+}
+
+.device-row.nearby {
+  background: rgba(17, 17, 27, 0.36);
+  border-color: rgba(255, 255, 255, 0.08);
+}
+
+.device-icon {
+  color: @bt_cyan;
+}
+
+.device-icon.connected {
+  color: @bt_mint;
+}
+
+.device-icon.nearby {
+  color: rgba(51, 204, 255, 0.78);
+}
+
+.device-name {
+  color: @bt_text;
+  font-size: 12px;
+  font-weight: 500;
+}
+
+.device-detail {
+  color: @bt_muted;
+  font-size: 10px;
+  font-weight: 400;
+}
+
+.device-detail.connected {
+  color: rgba(0, 255, 153, 0.88);
+}
+
+.battery-pill {
+  color: @bt_mint;
+  background: rgba(0, 255, 153, 0.10);
+  border: 1px solid rgba(0, 255, 153, 0.24);
+  border-radius: 5px;
+  padding: 0px 5px;
+  font-size: 9px;
+  font-weight: 600;
+}
+
+.battery-pill.low {
+  color: @bt_amber;
+  background: rgba(255, 204, 102, 0.11);
+  border-color: rgba(255, 204, 102, 0.32);
+}
+
+/* Row action pills */
+button.action-pill {
+  border-radius: 7px;
+  padding: 4px 10px;
+  min-height: 24px;
+  font-size: 11px;
+  font-weight: 600;
+}
+
+button.action-pill.connect,
+button.action-pill.pair {
+  color: @bt_cyan;
+  background: rgba(51, 204, 255, 0.09);
+  border: 1px solid rgba(51, 204, 255, 0.28);
+}
+
+button.action-pill.connect:hover,
+button.action-pill.pair:hover {
+  color: @bt_mint;
+  background: rgba(0, 255, 153, 0.13);
+  border-color: rgba(0, 255, 153, 0.50);
+}
+
+button.action-pill.disconnect {
+  color: rgba(255, 255, 255, 0.82);
+  background: rgba(255, 255, 255, 0.06);
+  border: 1px solid rgba(255, 255, 255, 0.14);
+}
+
+button.action-pill.disconnect:hover {
+  color: @bt_red;
+  background: rgba(255, 102, 102, 0.12);
+  border-color: rgba(255, 102, 102, 0.42);
+}
+
+button.forget-button {
+  color: rgba(255, 255, 255, 0.46);
+  background: transparent;
+  border: 1px solid transparent;
+  border-radius: 7px;
+  padding: 4px 6px;
+  min-width: 24px;
+  min-height: 24px;
+  font-size: 10px;
+  font-weight: 600;
+}
+
+button.forget-button:hover {
+  color: @bt_red;
+  background: rgba(255, 102, 102, 0.10);
+  border-color: rgba(255, 102, 102, 0.30);
+}
+
+button.forget-button.armed {
+  color: @bt_text;
+  background: rgba(255, 102, 102, 0.24);
+  border-color: rgba(255, 102, 102, 0.72);
+  padding: 4px 9px;
+}
+
+/* Scan toggle button */
+button.scan-button {
+  color: @bt_cyan;
+  background: rgba(51, 204, 255, 0.09);
+  border: 1px solid rgba(51, 204, 255, 0.28);
+  border-radius: 7px;
+  padding: 3px 10px;
+  min-height: 24px;
+  font-size: 11px;
+  font-weight: 600;
+}
+
+button.scan-button:hover {
+  color: @bt_mint;
+  background: rgba(0, 255, 153, 0.12);
+  border-color: rgba(0, 255, 153, 0.45);
+}
+
+button.scan-button.scanning {
+  color: @bt_mint;
+  background: rgba(0, 255, 153, 0.11);
+  border-color: rgba(0, 255, 153, 0.45);
+}
+
+button.subtle-link-button {
+  color: @bt_muted;
+  background: transparent;
+  border: none;
+  padding: 2px 4px;
+  min-height: 18px;
+  font-size: 10px;
+  font-weight: 500;
+}
+
+button.subtle-link-button:hover {
+  color: @bt_cyan;
+}
+
+/* Inline Agent Pairing Prompt */
+.auth-card {
+  background: rgba(51, 204, 255, 0.08);
+  border: 1px solid rgba(51, 204, 255, 0.38);
+  border-radius: 10px;
+  padding: 12px;
+}
+
+.auth-title {
+  color: @bt_text;
+  font-size: 13px;
+  font-weight: 700;
+}
+
+.auth-detail {
+  color: @bt_muted;
+  font-size: 11px;
+}
+
+.auth-code {
+  color: @bt_mint;
+  background: rgba(17, 17, 27, 0.55);
+  border: 1px solid rgba(0, 255, 153, 0.32);
+  border-radius: 8px;
+  padding: 8px 12px;
+  font-size: 20px;
+  font-weight: 700;
+  letter-spacing: 4px;
+}
+
+entry.auth-entry {
+  color: @bt_text;
+  background: rgba(17, 17, 27, 0.65);
+  border: 1px solid rgba(51, 204, 255, 0.34);
+  border-radius: 7px;
+  padding: 6px 10px;
+  font-size: 12px;
+}
+
+button.auth-cancel-button,
+button.auth-confirm-button {
+  border-radius: 8px;
+  min-height: 30px;
+  padding: 3px 10px;
+  font-size: 11px;
+  font-weight: 600;
+}
+
+button.auth-cancel-button {
+  color: @bt_red;
+  background: rgba(255, 102, 102, 0.08);
+  border: 1px solid rgba(255, 102, 102, 0.32);
+}
+
+button.auth-cancel-button:hover {
+  color: @bt_text;
+  background: rgba(255, 102, 102, 0.24);
+  border-color: rgba(255, 102, 102, 0.72);
+}
+
+button.auth-confirm-button {
+  color: @bt_mint;
+  background: rgba(0, 255, 153, 0.12);
+  border: 1px solid rgba(0, 255, 153, 0.42);
+}
+
+button.auth-confirm-button:hover {
+  color: @bt_text;
+  background: rgba(0, 255, 153, 0.25);
+  border-color: rgba(0, 255, 153, 0.75);
+}
+
+.empty-state {
+  color: @bt_muted;
+  font-size: 11px;
+  font-weight: 400;
+  padding: 4px 2px;
+}
+
+.bt-error {
+  color: @bt_red;
+  background: rgba(255, 102, 102, 0.09);
+  border: 1px solid rgba(255, 102, 102, 0.25);
+  border-radius: 7px;
+  font-size: 11px;
+  padding: 8px;
+}
+
+button:disabled,
+switch:disabled {
+  opacity: 0.45;
+}
+
+tooltip {
+  color: @bt_text;
+  background: rgba(17, 17, 27, 0.96);
+  border: 1px solid rgba(51, 204, 255, 0.3);
+  border-radius: 7px;
+}

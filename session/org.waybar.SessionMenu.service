@@ -1,0 +1,4 @@
+[D-BUS Service]
+Name=org.waybar.SessionMenu
+Exec=/bin/sh -c 'exec "$HOME/.local/bin/waybar-session-menu" --gapplication-service'
+SystemdService=waybar-session-menu.service

@@ -1,0 +1,4 @@
+[D-BUS Service]
+Name=org.waybar.BluetoothPanel
+Exec=/bin/sh -c 'exec "$HOME/.local/bin/waybar-bluetooth-panel" --gapplication-service'
+SystemdService=waybar-bluetooth-panel.service

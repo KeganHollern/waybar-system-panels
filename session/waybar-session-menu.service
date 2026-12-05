@@ -1,0 +1,11 @@
+[Unit]
+Description=Waybar GTK 4 Session and power menu
+After=graphical-session.target
+PartOf=graphical-session.target
+
+[Service]
+Type=dbus
+BusName=org.waybar.SessionMenu
+ExecStart=%h/.local/bin/waybar-session-menu --gapplication-service
+Restart=on-failure
+RestartSec=2

@@ -1,0 +1,728 @@
+#!/usr/bin/env python3
+"""A warm GTK 4 layer-shell session and power menu for Waybar."""
+
+from __future__ import annotations
+
+import os
+import shlex
+import shutil
+import signal
+import subprocess
+import sys
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Callable, Mapping
+
+_XDG_CONFIG_HOME = Path(os.environ.get("XDG_CONFIG_HOME") or (Path.home() / ".config"))
+_SUITE_CONFIG_DIR = _XDG_CONFIG_HOME / "waybar-system-panels"
+_SCRIPT_DIR = Path(__file__).resolve().parent
+for _candidate in (
+    _SUITE_CONFIG_DIR / "session",
+    _SUITE_CONFIG_DIR / "common",
+    _SCRIPT_DIR,
+    _SCRIPT_DIR.parent / "common",
+):
+    if _candidate.is_dir() and str(_candidate) not in sys.path:
+        sys.path.insert(0, str(_candidate))
+
+from panel_common import ensure_layer_shell, resolve_style_path  # noqa: E402
+
+
+# PyGObject otherwise loads libwayland-client before gtk4-layer-shell, which
+# makes the latter refuse to turn this GtkWindow into a layer surface. Re-exec
+# once with the layer-shell library first in the loader order.
+if __name__ == "__main__":
+    ensure_layer_shell(
+        "WAYBAR_SESSION_MENU_LAYER_SHELL",
+        "waybar-session-menu",
+        __file__,
+        sys.argv[1:],
+    )
+
+import gi  # noqa: E402
+
+gi.require_version("Gdk", "4.0")
+gi.require_version("Gtk", "4.0")
+gi.require_version("Gtk4LayerShell", "1.0")
+gi.require_version("GLibUnix", "2.0")
+
+from gi.repository import Gdk, Gio, GLib, GLibUnix, Gtk, Gtk4LayerShell  # noqa: E402
+
+
+APP_ID = "org.waybar.SessionMenu"
+NAMESPACE = "waybar-session-menu"
+SWAYNC_BUS_NAME = "org.erikreider.swaync.cc"
+SWAYNC_OBJECT_PATH = "/org/erikreider/swaync/cc"
+SWAYNC_INTERFACE = "org.erikreider.swaync.cc"
+SWAYNC_INHIBITOR = APP_ID
+
+
+@dataclass(frozen=True)
+class Action:
+    label: str
+    icon: str
+    command: tuple[str, ...]
+    confirmation: str | None = None
+    detail: str = ""
+    hint: str = ""
+    requires: tuple[str, ...] = ()
+
+
+def _env_cmd(env: Mapping[str, str], *names: str) -> tuple[str, ...] | None:
+    for name in names:
+        raw = env.get(name, "").strip()
+        if raw:
+            parts = tuple(shlex.split(raw))
+            if parts:
+                return parts
+    return None
+
+
+def _wrap_hypr_exec(
+    command: tuple[str, ...],
+    which: Callable[[str], str | None],
+    env: Mapping[str, str],
+) -> tuple[str, ...]:
+    """Ask Hyprland to own a spawned UI helper so it survives this menu closing."""
+    if env.get("HYPRLAND_INSTANCE_SIGNATURE") and which("hyprctl"):
+        return ("hyprctl", "dispatch", "exec", shlex.join(command))
+    return command
+
+
+def build_actions(
+    which: Callable[[str], str | None] = shutil.which,
+    env: Mapping[str, str] | None = None,
+) -> dict[str, Action]:
+    """Build the session actions using env overrides or portable desktop defaults."""
+    environ = os.environ if env is None else env
+    has_hyprshutdown = bool(which("hyprshutdown"))
+    has_hyprland = bool(environ.get("HYPRLAND_INSTANCE_SIGNATURE") and which("hyprctl"))
+
+    lock_cmd = _env_cmd(environ, "WAYBAR_SESSION_LOCK_CMD", "SESSION_LOCK_CMD")
+    if lock_cmd is None:
+        lock_cmd = ("loginctl", "lock-session") if which("loginctl") else ("hyprlock",)
+
+    sleep_cmd = _env_cmd(environ, "WAYBAR_SESSION_SLEEP_CMD") or ("systemctl", "suspend")
+
+    logout_override = _env_cmd(environ, "WAYBAR_SESSION_LOGOUT_CMD")
+    logout_requires: tuple[str, ...] = ()
+    if logout_override is not None:
+        logout_cmd = logout_override
+    elif has_hyprshutdown:
+        logout_cmd = _wrap_hypr_exec(("hyprshutdown", "--top-label", "Logging out…"), which, environ)
+        logout_requires = ("hyprshutdown",)
+    elif has_hyprland:
+        logout_cmd = ("hyprctl", "dispatch", "exit")
+    elif environ.get("XDG_SESSION_ID"):
+        logout_cmd = ("loginctl", "terminate-session", environ["XDG_SESSION_ID"])
+    else:
+        logout_cmd = ("loginctl", "terminate-user", environ.get("USER", ""))
+
+    restart_override = _env_cmd(environ, "WAYBAR_SESSION_RESTART_CMD")
+    restart_requires: tuple[str, ...] = ()
+    if restart_override is not None:
+        restart_cmd = restart_override
+    elif has_hyprshutdown:
+        restart_cmd = _wrap_hypr_exec(
+            ("hyprshutdown", "--top-label", "Restarting…", "--post-cmd", "systemctl reboot"),
+            which,
+            environ,
+        )
+        restart_requires = ("hyprshutdown",)
+    else:
+        restart_cmd = ("systemctl", "reboot")
+
+    shutdown_override = _env_cmd(environ, "WAYBAR_SESSION_SHUTDOWN_CMD")
+    shutdown_requires: tuple[str, ...] = ()
+    if shutdown_override is not None:
+        shutdown_cmd = shutdown_override
+    elif has_hyprshutdown:
+        shutdown_cmd = _wrap_hypr_exec(
+            ("hyprshutdown", "--top-label", "Shutting down…", "--post-cmd", "systemctl poweroff"),
+            which,
+            environ,
+        )
+        shutdown_requires = ("hyprshutdown",)
+    else:
+        shutdown_cmd = ("systemctl", "poweroff")
+
+    lock_hint = environ.get("WAYBAR_SESSION_LOCK_HINT", "SUPER+L").strip()
+
+    return {
+        "lock": Action(
+            label="Lock",
+            icon="󰌾",
+            command=lock_cmd,
+            hint=lock_hint,
+        ),
+        "sleep": Action(
+            label="Sleep",
+            icon="󰒲",
+            command=sleep_cmd,
+        ),
+        "logout": Action(
+            label="Log out",
+            icon="󰍃",
+            command=logout_cmd,
+            confirmation="Log out?",
+            detail="Open apps will be asked to close gracefully.",
+            requires=logout_requires,
+        ),
+        "restart": Action(
+            label="Restart",
+            icon="󰜉",
+            command=restart_cmd,
+            confirmation="Restart?",
+            detail="Open apps will close gracefully, then the system will restart.",
+            requires=restart_requires,
+        ),
+        "shutdown": Action(
+            label="Shut down",
+            icon="",
+            command=shutdown_cmd,
+            confirmation="Shut down?",
+            detail="Open apps will close gracefully, then the system will power off.",
+            requires=shutdown_requires,
+        ),
+    }
+
+
+def _find_missing_executable(
+    action: Action,
+    which: Callable[[str], str | None] = shutil.which,
+) -> str | None:
+    for executable in (action.command[0], *action.requires):
+        if os.path.isabs(executable):
+            if not (os.path.isfile(executable) and os.access(executable, os.X_OK)):
+                return Path(executable).name
+        elif which(executable) is None:
+            return executable
+    return None
+
+
+class SessionMenu(Gtk.Application):
+    """Unique GTK application: a second invocation toggles the first one closed."""
+
+    def __init__(self, actions: dict[str, Action] | None = None) -> None:
+        super().__init__(
+            application_id=APP_ID,
+            flags=Gio.ApplicationFlags.HANDLES_COMMAND_LINE,
+        )
+        self.actions: dict[str, Action] = build_actions() if actions is None else actions
+        self.window: Gtk.ApplicationWindow | None = None
+        self.stack: Gtk.Stack | None = None
+        self.pending_action: str | None = None
+        self.dry_run = False
+        self.error_label: Gtk.Label | None = None
+        self.first_action_button: Gtk.Button | None = None
+        self.confirm_icon: Gtk.Label | None = None
+        self.confirm_title: Gtk.Label | None = None
+        self.confirm_detail: Gtk.Label | None = None
+        self.confirm_button: Gtk.Button | None = None
+        self.cancel_button: Gtk.Button | None = None
+        self.subtitle_label: Gtk.Label | None = None
+        self.swaync_proxy: Gio.DBusProxy | None = None
+        self.notifications_inhibited = False
+        self.keep_alive = False
+
+    def do_startup(self) -> None:
+        Gtk.Application.do_startup(self)
+
+        # Make sure a normal process stop cannot leave our SwayNC inhibitor
+        # behind. SIGKILL is handled on the next launch by removing our stale
+        # app-specific inhibitor before adding it again.
+        GLibUnix.signal_add(
+            GLib.PRIORITY_DEFAULT,
+            signal.SIGTERM,
+            self.on_termination_signal,
+        )
+        GLibUnix.signal_add(
+            GLib.PRIORITY_DEFAULT,
+            signal.SIGINT,
+            self.on_termination_signal,
+        )
+
+        provider = Gtk.CssProvider()
+        style_path = resolve_style_path("session", _SCRIPT_DIR)
+        try:
+            provider.load_from_path(str(style_path))
+        except GLib.Error as error:
+            print(f"waybar-session-menu: could not load {style_path}: {error}", file=sys.stderr)
+
+        display = Gdk.Display.get_default()
+        if display is not None:
+            Gtk.StyleContext.add_provider_for_display(
+                display,
+                provider,
+                Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION,
+            )
+
+        for name, callback in (("toggle", self.on_toggle_action), ("close", self.on_close_action)):
+            action = Gio.SimpleAction.new(name, None)
+            action.connect("activate", callback)
+            self.add_action(action)
+
+        # D-Bus service mode keeps GTK, CSS, fonts, and the window tree warm.
+        # A Waybar click then only sends a small action to this process.
+        if self.get_flags() & Gio.ApplicationFlags.IS_SERVICE:
+            self.keep_alive = True
+            self.hold()
+            GLib.idle_add(self.prepare_window)
+            GLib.idle_add(self.prepare_swaync_proxy)
+
+    def do_command_line(self, command_line: Gio.ApplicationCommandLine) -> int:
+        raw_arguments = command_line.get_arguments()
+        arguments = [
+            argument.decode() if isinstance(argument, bytes) else argument
+            for argument in raw_arguments
+        ]
+
+        unknown = [arg for arg in arguments[1:] if arg not in ("--dry-run", "--help", "-h")]
+        if unknown:
+            command_line.printerr_literal(
+                f"Unknown option: {unknown[0]}\nUse --help for usage.\n"
+            )
+            return 2
+
+        if "--help" in arguments or "-h" in arguments:
+            command_line.print_literal(
+                "Usage: waybar-session-menu [--dry-run | --gapplication-service]\n\n"
+                "Open the session menu, or close it if it is already open.\n"
+                "  --dry-run  print the selected action instead of running it\n"
+            )
+            return 0
+
+        self.dry_run = "--dry-run" in arguments
+        self.activate()
+        return 0
+
+    def on_toggle_action(
+        self,
+        _action: Gio.SimpleAction,
+        _parameter: GLib.Variant | None,
+    ) -> None:
+        """Toggle the normal menu from its fast GApplication action."""
+        self.dry_run = False
+        self.activate()
+
+    def on_close_action(
+        self,
+        _action: Gio.SimpleAction,
+        _parameter: GLib.Variant | None,
+    ) -> None:
+        self.dismiss()
+
+    def prepare_window(self) -> bool:
+        """Build the hidden window once so a later open is fast."""
+        if self.window is None:
+            self.window = self.build_window()
+        return GLib.SOURCE_REMOVE
+
+    def prepare_swaync_proxy(self) -> bool:
+        """Warm the notification control connection outside the open path."""
+        self.get_swaync_proxy()
+        return GLib.SOURCE_REMOVE
+
+    def suppress_popups_after_first_frame(
+        self,
+        _widget: Gtk.Widget,
+        _frame_clock: Gdk.FrameClock,
+    ) -> bool:
+        """Move notification control work after the first visible frame."""
+        GLib.idle_add(self.suppress_popups_if_visible)
+        return GLib.SOURCE_REMOVE
+
+    def suppress_popups_if_visible(self) -> bool:
+        """Suppress popups only when the menu is still open."""
+        if self.window is not None and self.window.get_visible():
+            self.suppress_notification_popups()
+        return GLib.SOURCE_REMOVE
+
+    def reset_window_state(self) -> None:
+        """Return the reused window to its first page before it opens."""
+        self.pending_action = None
+        if self.stack is not None:
+            self.stack.set_visible_child_name("actions")
+        if self.error_label is not None:
+            self.error_label.set_visible(False)
+        if self.subtitle_label is not None:
+            self.subtitle_label.set_label(
+                "Preview mode · actions are disabled"
+                if self.dry_run
+                else "What should this desktop do?"
+            )
+        if self.window is not None:
+            self.window.set_default_widget(None)
+
+    def do_activate(self) -> None:
+        if self.window is not None and self.window.get_visible():
+            self.dismiss()
+            return
+
+        try:
+            self.prepare_window()
+            self.reset_window_state()
+            assert self.window is not None
+            self.window.present()
+            self.window.add_tick_callback(self.suppress_popups_after_first_frame)
+        except Exception:
+            self.restore_notification_popups()
+            raise
+        if self.first_action_button is not None:
+            GLib.idle_add(self.first_action_button.grab_focus)
+
+    def build_window(self) -> Gtk.ApplicationWindow:
+        window = Gtk.ApplicationWindow(application=self)
+        window.set_name("session-overlay")
+        window.set_title("Session")
+        window.set_modal(True)
+
+        display = Gdk.Display.get_default()
+        if (
+            display is not None
+            and display.__gtype__.name == "GdkWaylandDisplay"
+            and Gtk4LayerShell.is_supported()
+        ):
+            Gtk4LayerShell.init_for_window(window)
+            Gtk4LayerShell.set_namespace(window, NAMESPACE)
+            Gtk4LayerShell.set_layer(window, Gtk4LayerShell.Layer.OVERLAY)
+            Gtk4LayerShell.set_exclusive_zone(window, 0)
+            Gtk4LayerShell.set_keyboard_mode(window, Gtk4LayerShell.KeyboardMode.EXCLUSIVE)
+            for edge in (
+                Gtk4LayerShell.Edge.TOP,
+                Gtk4LayerShell.Edge.RIGHT,
+                Gtk4LayerShell.Edge.BOTTOM,
+                Gtk4LayerShell.Edge.LEFT,
+            ):
+                Gtk4LayerShell.set_anchor(window, edge, True)
+
+        overlay = Gtk.Overlay()
+        overlay.set_hexpand(True)
+        overlay.set_vexpand(True)
+
+        backdrop = Gtk.Box()
+        backdrop.set_name("session-backdrop")
+        backdrop.set_hexpand(True)
+        backdrop.set_vexpand(True)
+        outside_click = Gtk.GestureClick()
+        outside_click.connect("pressed", lambda *_args: self.dismiss())
+        backdrop.add_controller(outside_click)
+        overlay.set_child(backdrop)
+
+        card_frame = Gtk.Box()
+        card_frame.set_name("session-card-frame")
+        card_frame.set_halign(Gtk.Align.END)
+        card_frame.set_valign(Gtk.Align.START)
+        card_frame.set_margin_top(8)
+        card_frame.set_margin_end(14)
+        card_frame.set_size_request(342, -1)
+
+        card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        card.set_name("session-card")
+        card_frame.append(card)
+        overlay.add_overlay(card_frame)
+
+        header = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+        header.add_css_class("session-header")
+        title_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=1)
+        title_box.set_hexpand(True)
+        title = Gtk.Label(label="Session", xalign=0)
+        title.add_css_class("session-title")
+        subtitle_text = (
+            "Preview mode · actions are disabled"
+            if self.dry_run
+            else "What should this desktop do?"
+        )
+        self.subtitle_label = Gtk.Label(label=subtitle_text, xalign=0)
+        self.subtitle_label.add_css_class("session-subtitle")
+        title_box.append(title)
+        title_box.append(self.subtitle_label)
+        header.append(title_box)
+
+        escape_hint = Gtk.Button(label="ESC")
+        escape_hint.set_valign(Gtk.Align.CENTER)
+        escape_hint.add_css_class("escape-hint")
+        escape_hint.set_tooltip_text("Close session menu")
+        escape_hint.connect("clicked", lambda *_args: self.dismiss())
+        header.append(escape_hint)
+        card.append(header)
+
+        self.stack = Gtk.Stack()
+        self.stack.set_transition_type(Gtk.StackTransitionType.CROSSFADE)
+        self.stack.set_transition_duration(80)
+        self.stack.add_named(self.build_action_page(), "actions")
+        self.stack.add_named(self.build_confirmation_page(), "confirmation")
+        self.stack.set_visible_child_name("actions")
+        card.append(self.stack)
+
+        key_controller = Gtk.EventControllerKey()
+        key_controller.connect("key-pressed", self.on_key_pressed)
+        window.add_controller(key_controller)
+        window.connect("close-request", self.on_close_request)
+        window.set_child(overlay)
+        return window
+
+    def build_action_page(self) -> Gtk.Widget:
+        page = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=5)
+        page.add_css_class("action-list")
+
+        for key in ("lock", "sleep", "logout", "restart", "shutdown"):
+            action = self.actions[key]
+            button = Gtk.Button()
+            button.add_css_class("action-button")
+            button.connect("clicked", self.on_action_clicked, key)
+
+            row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=11)
+            icon = Gtk.Label(label=action.icon)
+            icon.add_css_class("action-icon")
+            icon.set_size_request(30, -1)
+            row.append(icon)
+
+            label = Gtk.Label(label=action.label, xalign=0)
+            label.add_css_class("action-label")
+            label.set_hexpand(True)
+            row.append(label)
+
+            if action.hint:
+                hint = Gtk.Label(label=action.hint)
+                hint.set_valign(Gtk.Align.CENTER)
+                hint.add_css_class("key-hint")
+                row.append(hint)
+
+            chevron = Gtk.Label(label="›")
+            chevron.add_css_class("action-chevron")
+            row.append(chevron)
+            button.set_child(row)
+            page.append(button)
+
+            if self.first_action_button is None:
+                self.first_action_button = button
+
+        self.error_label = Gtk.Label(xalign=0, wrap=True)
+        self.error_label.add_css_class("error-label")
+        self.error_label.set_visible(False)
+        page.append(self.error_label)
+        return page
+
+    def build_confirmation_page(self) -> Gtk.Widget:
+        page = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+        page.add_css_class("confirmation-page")
+
+        self.confirm_icon = Gtk.Label()
+        self.confirm_icon.add_css_class("confirmation-icon")
+        page.append(self.confirm_icon)
+
+        self.confirm_title = Gtk.Label(xalign=0)
+        self.confirm_title.add_css_class("confirmation-title")
+        page.append(self.confirm_title)
+
+        self.confirm_detail = Gtk.Label(xalign=0, wrap=True)
+        self.confirm_detail.set_max_width_chars(35)
+        self.confirm_detail.add_css_class("confirmation-detail")
+        page.append(self.confirm_detail)
+
+        buttons = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        buttons.set_homogeneous(True)
+        buttons.add_css_class("confirmation-buttons")
+
+        self.cancel_button = Gtk.Button(label="Cancel")
+        self.cancel_button.add_css_class("cancel-button")
+        self.cancel_button.set_receives_default(True)
+        self.cancel_button.connect("clicked", self.cancel_confirmation)
+        buttons.append(self.cancel_button)
+
+        self.confirm_button = Gtk.Button()
+        self.confirm_button.add_css_class("destructive-button")
+        self.confirm_button.connect("clicked", self.run_pending_action)
+        buttons.append(self.confirm_button)
+
+        page.append(buttons)
+        return page
+
+    def on_action_clicked(self, _button: Gtk.Button, key: str) -> None:
+        action = self.actions[key]
+        if action.confirmation is None:
+            self.execute_action(key)
+            return
+
+        self.pending_action = key
+        assert self.confirm_icon is not None
+        assert self.confirm_title is not None
+        assert self.confirm_detail is not None
+        assert self.confirm_button is not None
+        assert self.cancel_button is not None
+        assert self.stack is not None
+        assert self.window is not None
+
+        self.confirm_icon.set_label(action.icon)
+        self.confirm_title.set_label(action.confirmation)
+        self.confirm_detail.set_label(action.detail)
+        self.confirm_button.set_label(action.label)
+        self.stack.set_visible_child_name("confirmation")
+        self.window.set_default_widget(self.cancel_button)
+        GLib.idle_add(self.cancel_button.grab_focus)
+
+    def cancel_confirmation(self, _button: Gtk.Button | None = None) -> None:
+        self.pending_action = None
+        if self.stack is not None:
+            self.stack.set_visible_child_name("actions")
+        if self.window is not None:
+            self.window.set_default_widget(None)
+        if self.first_action_button is not None:
+            GLib.idle_add(self.first_action_button.grab_focus)
+
+    def run_pending_action(self, _button: Gtk.Button) -> None:
+        if self.pending_action is not None:
+            self.execute_action(self.pending_action)
+
+    def execute_action(self, key: str) -> None:
+        action = self.actions[key]
+
+        if self.dry_run:
+            print(f"{key}: {' '.join(action.command)}", flush=True)
+            self.dismiss()
+            return
+
+        missing = _find_missing_executable(action)
+        if missing is not None:
+            self.show_error(f"{missing} is not installed.")
+            return
+
+        try:
+            subprocess.Popen(
+                action.command,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                close_fds=True,
+                start_new_session=True,
+            )
+        except OSError as error:
+            self.show_error(f"Could not start {action.label.lower()}: {error.strerror}")
+            return
+
+        self.dismiss()
+
+    def show_error(self, message: str) -> None:
+        self.pending_action = None
+        if self.stack is not None:
+            self.stack.set_visible_child_name("actions")
+        if self.error_label is not None:
+            self.error_label.set_label(message)
+            self.error_label.set_visible(True)
+        if self.window is not None:
+            self.window.set_default_widget(None)
+
+    def on_key_pressed(
+        self,
+        _controller: Gtk.EventControllerKey,
+        keyval: int,
+        _keycode: int,
+        _state: Gdk.ModifierType,
+    ) -> bool:
+        if keyval == Gdk.KEY_Escape:
+            if self.pending_action is not None:
+                self.cancel_confirmation()
+                return True
+            self.dismiss()
+            return True
+        return False
+
+    def on_close_request(self, _window: Gtk.Window) -> bool:
+        self.dismiss()
+        return True
+
+    def dismiss(self) -> None:
+        window = self.window
+        if window is not None:
+            if self.keep_alive:
+                window.set_visible(False)
+            else:
+                self.window = None
+                window.destroy()
+        self.restore_notification_popups()
+        if not self.keep_alive:
+            self.quit()
+
+    def get_swaync_proxy(self) -> Gio.DBusProxy | None:
+        """Return SwayNC's live control proxy without starting a new daemon."""
+        if self.swaync_proxy is not None:
+            return self.swaync_proxy
+
+        try:
+            proxy = Gio.DBusProxy.new_for_bus_sync(
+                Gio.BusType.SESSION,
+                Gio.DBusProxyFlags.DO_NOT_AUTO_START,
+                None,
+                SWAYNC_BUS_NAME,
+                SWAYNC_OBJECT_PATH,
+                SWAYNC_INTERFACE,
+                None,
+            )
+        except GLib.Error:
+            return None
+
+        if proxy.get_name_owner() is None:
+            return None
+        self.swaync_proxy = proxy
+        return proxy
+
+    def call_swaync(
+        self,
+        method: str,
+        parameters: GLib.Variant | None = None,
+    ) -> GLib.Variant | None:
+        """Call SwayNC with a short timeout so opening the menu stays instant."""
+        proxy = self.get_swaync_proxy()
+        if proxy is None:
+            return None
+        try:
+            return proxy.call_sync(
+                method,
+                parameters,
+                Gio.DBusCallFlags.NONE,
+                750,
+                None,
+            )
+        except GLib.Error:
+            return None
+
+    def suppress_notification_popups(self) -> None:
+        """Reserve the top-right for this menu without changing the DND state."""
+        inhibitor_parameters = GLib.Variant("(s)", (SWAYNC_INHIBITOR,))
+        self.call_swaync("RemoveInhibitor", inhibitor_parameters)
+        result = self.call_swaync(
+            "AddInhibitor",
+            inhibitor_parameters,
+        )
+        self.notifications_inhibited = bool(result and result.unpack()[0])
+
+        self.call_swaync("HideAllNotifications")
+        self.call_swaync("SetVisibility", GLib.Variant("(b)", (False,)))
+
+    def restore_notification_popups(self) -> None:
+        """Release only the temporary inhibitor owned by this menu."""
+        self.call_swaync(
+            "RemoveInhibitor",
+            GLib.Variant("(s)", (SWAYNC_INHIBITOR,)),
+        )
+        self.notifications_inhibited = False
+
+    def on_termination_signal(self) -> bool:
+        self.restore_notification_popups()
+        self.quit()
+        return GLib.SOURCE_REMOVE
+
+    def do_shutdown(self) -> None:
+        try:
+            self.restore_notification_popups()
+        finally:
+            Gtk.Application.do_shutdown(self)
+
+
+def main() -> int:
+    return SessionMenu().run(sys.argv)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

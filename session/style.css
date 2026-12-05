@@ -1,0 +1,227 @@
+@define-color session_bg rgba(17, 17, 27, 0.88);
+@define-color session_surface rgba(27, 29, 42, 0.94);
+@define-color session_surface_hover rgba(51, 204, 255, 0.13);
+@define-color session_surface_focus rgba(0, 255, 153, 0.12);
+@define-color session_text #ffffff;
+@define-color session_muted rgba(255, 255, 255, 0.58);
+@define-color session_cyan #33ccff;
+@define-color session_mint #00ff99;
+@define-color session_red #ff6666;
+
+* {
+  font-family: "JetBrainsMono Nerd Font", monospace;
+}
+
+window#session-overlay,
+#session-overlay {
+  background: transparent;
+}
+
+#session-backdrop {
+  background: transparent;
+}
+
+#session-card-frame {
+  background: transparent;
+  border: 2px solid transparent;
+  border-image-source: url("../common/gradient-border.svg");
+  border-image-slice: 14;
+  border-image-width: 14px;
+  border-image-repeat: stretch;
+  border-radius: 15px;
+  padding: 0;
+  box-shadow:
+    0 18px 42px rgba(0, 0, 0, 0.38),
+    0 6px 16px rgba(0, 0, 0, 0.24);
+}
+
+#session-card {
+  color: @session_text;
+  background: @session_bg;
+  border-radius: 13px;
+  padding: 15px;
+}
+
+.session-header {
+  margin: 0 2px 12px;
+}
+
+.session-title {
+  color: @session_text;
+  font-size: 17px;
+  font-weight: 700;
+}
+
+.session-subtitle {
+  color: @session_muted;
+  font-size: 11px;
+  font-weight: 400;
+}
+
+button {
+  background-image: none;
+  box-shadow: none;
+  text-shadow: none;
+  transition: background-color 80ms ease, border-color 80ms ease, color 80ms ease;
+}
+
+button.escape-hint {
+  color: rgba(51, 204, 255, 0.78);
+  background: rgba(51, 204, 255, 0.08);
+  border: 1px solid rgba(51, 204, 255, 0.22);
+  border-radius: 6px;
+  min-height: 25px;
+  padding: 2px 7px;
+  font-size: 9px;
+  font-weight: 600;
+}
+
+button.escape-hint:hover {
+  color: @session_mint;
+  background: rgba(0, 255, 153, 0.07);
+  border-color: rgba(0, 255, 153, 0.28);
+}
+
+.key-hint {
+  color: rgba(51, 204, 255, 0.78);
+  background: rgba(51, 204, 255, 0.08);
+  border: 1px solid rgba(51, 204, 255, 0.22);
+  border-radius: 6px;
+  font-size: 9px;
+  font-weight: 600;
+  padding: 3px 6px;
+}
+
+.action-list {
+  padding: 0;
+}
+
+button.action-button {
+  color: @session_text;
+  background: rgba(255, 255, 255, 0.025);
+  border: 1px solid rgba(51, 204, 255, 0.10);
+  border-radius: 10px;
+  box-shadow: none;
+  min-height: 46px;
+  padding: 2px 11px;
+}
+
+button.action-button:hover {
+  background: @session_surface_hover;
+  border-color: rgba(51, 204, 255, 0.52);
+  box-shadow: 0 0 16px rgba(51, 204, 255, 0.08);
+}
+
+button.action-button:focus {
+  background: @session_surface_focus;
+  border-color: rgba(0, 255, 153, 0.72);
+  outline: none;
+  box-shadow: 0 0 0 1px rgba(0, 255, 153, 0.16);
+}
+
+button.action-button:active {
+  background: rgba(0, 255, 153, 0.18);
+}
+
+.action-icon {
+  color: @session_cyan;
+  font-size: 19px;
+  font-weight: 400;
+}
+
+button.action-button:hover .action-icon,
+button.action-button:focus .action-icon {
+  color: @session_mint;
+}
+
+.action-label {
+  color: @session_text;
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.action-chevron {
+  color: rgba(255, 255, 255, 0.27);
+  font-size: 18px;
+  font-weight: 400;
+}
+
+button.action-button:hover .action-chevron,
+button.action-button:focus .action-chevron {
+  color: @session_mint;
+}
+
+.error-label {
+  color: @session_red;
+  background: rgba(255, 102, 102, 0.09);
+  border: 1px solid rgba(255, 102, 102, 0.25);
+  border-radius: 8px;
+  font-size: 11px;
+  padding: 7px 9px;
+  margin-top: 5px;
+}
+
+.confirmation-page {
+  min-height: 239px;
+  padding: 11px 4px 3px;
+}
+
+.confirmation-icon {
+  color: @session_red;
+  font-size: 30px;
+  font-weight: 400;
+  margin-bottom: 5px;
+}
+
+.confirmation-title {
+  color: @session_text;
+  font-size: 17px;
+  font-weight: 700;
+}
+
+.confirmation-detail {
+  color: @session_muted;
+  font-size: 11px;
+  font-weight: 400;
+}
+
+.confirmation-buttons {
+  margin-top: 16px;
+}
+
+button.cancel-button,
+button.destructive-button {
+  border-radius: 9px;
+  box-shadow: none;
+  min-height: 38px;
+  padding: 3px 11px;
+  font-size: 12px;
+  font-weight: 600;
+}
+
+button.cancel-button {
+  color: @session_text;
+  background: rgba(51, 204, 255, 0.08);
+  border: 1px solid rgba(51, 204, 255, 0.28);
+}
+
+button.cancel-button:hover,
+button.cancel-button:focus {
+  background: rgba(0, 255, 153, 0.13);
+  border-color: rgba(0, 255, 153, 0.62);
+  outline: none;
+}
+
+button.destructive-button {
+  color: @session_red;
+  background: rgba(255, 102, 102, 0.08);
+  border: 1px solid rgba(255, 102, 102, 0.34);
+}
+
+button.destructive-button:hover,
+button.destructive-button:focus {
+  color: @session_text;
+  background: rgba(255, 102, 102, 0.24);
+  border-color: rgba(255, 102, 102, 0.80);
+  outline: none;
+}

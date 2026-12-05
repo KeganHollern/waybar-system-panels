@@ -1,0 +1,11 @@
+[Unit]
+Description=Waybar GTK 4 Audio control panel
+After=graphical-session.target pipewire-pulse.service
+PartOf=graphical-session.target
+
+[Service]
+Type=dbus
+BusName=org.waybar.AudioPanel
+ExecStart=%h/.local/bin/waybar-audio-panel --gapplication-service
+Restart=on-failure
+RestartSec=2

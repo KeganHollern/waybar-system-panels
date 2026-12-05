@@ -1,0 +1,4 @@
+[D-BUS Service]
+Name=org.waybar.WifiPanel
+Exec=/bin/sh -c 'exec "$HOME/.local/bin/waybar-wifi-panel" --gapplication-service'
+SystemdService=waybar-wifi-panel.service

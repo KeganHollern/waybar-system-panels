@@ -1,0 +1,4 @@
+[D-BUS Service]
+Name=org.waybar.AudioPanel
+Exec=/bin/sh -c 'exec "$HOME/.local/bin/waybar-audio-panel" --gapplication-service'
+SystemdService=waybar-audio-panel.service

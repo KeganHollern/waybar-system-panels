@@ -1,0 +1,11 @@
+[Unit]
+Description=Waybar GTK 4 Bluetooth control panel
+After=graphical-session.target
+PartOf=graphical-session.target
+
+[Service]
+Type=dbus
+BusName=org.waybar.BluetoothPanel
+ExecStart=%h/.local/bin/waybar-bluetooth-panel --gapplication-service
+Restart=on-failure
+RestartSec=2

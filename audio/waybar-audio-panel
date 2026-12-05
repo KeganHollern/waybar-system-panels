@@ -1,0 +1,664 @@
+#!/usr/bin/env python3
+"""A warm GTK 4 layer-shell audio control panel for Waybar."""
+
+from __future__ import annotations
+
+import json
+import os
+import shlex
+import shutil
+import signal
+import sys
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+_XDG_CONFIG_HOME = Path(os.environ.get("XDG_CONFIG_HOME") or (Path.home() / ".config"))
+_SUITE_CONFIG_DIR = _XDG_CONFIG_HOME / "waybar-system-panels"
+_SCRIPT_DIR = Path(__file__).resolve().parent
+for _candidate in (
+    _SUITE_CONFIG_DIR / "audio",
+    _SUITE_CONFIG_DIR / "common",
+    _SCRIPT_DIR,
+    _SCRIPT_DIR.parent / "common",
+):
+    if _candidate.is_dir() and str(_candidate) not in sys.path:
+        sys.path.insert(0, str(_candidate))
+
+from audio_backend import AudioError, Backend, Device, Snapshot  # noqa: E402
+from panel_common import (  # noqa: E402
+    ensure_layer_shell,
+    resolve_popup_position,
+    resolve_style_path,
+)
+
+
+def _run_check() -> int:
+    state = Backend().snapshot()
+    print(
+        json.dumps(
+            {
+                "outputs": [device.label for device in state.outputs],
+                "inputs": [device.label for device in state.inputs],
+                "default_output": state.selected("sink").label if state.selected("sink") else None,
+                "default_input": state.selected("source").label if state.selected("source") else None,
+            },
+            indent=2,
+        )
+    )
+    return 0
+
+
+# Read-only diagnostics need neither GTK nor a window.
+# Layer-shell must be loaded before PyGObject loads libwayland-client.
+if __name__ == "__main__":
+    if "--check" in sys.argv:
+        raise SystemExit(_run_check())
+    ensure_layer_shell(
+        "WAYBAR_AUDIO_PANEL_LAYER_SHELL",
+        "waybar-audio-panel",
+        __file__,
+        sys.argv[1:],
+    )
+
+import gi  # noqa: E402
+
+gi.require_version("Gdk", "4.0")
+gi.require_version("Gtk", "4.0")
+gi.require_version("Gtk4LayerShell", "1.0")
+gi.require_version("GLibUnix", "2.0")
+from gi.repository import Gdk, Gio, GLib, GLibUnix, Gtk, Gtk4LayerShell, Pango  # noqa: E402
+
+
+APP_ID = "org.waybar.AudioPanel"
+NAMESPACE = "waybar-audio-panel"
+CARD_WIDTH = 390
+FALLBACK_RIGHT_OFFSET = 355
+
+
+class AudioControls:
+    def __init__(self, panel: AudioPanel, kind: str, title: str, icon_name: str) -> None:
+        self.panel = panel
+        self.kind = kind
+        self.name: str | None = None
+        self.items: tuple[Device, ...] = ()
+        self.updating = False
+        self.rows_key = None
+        self.dragging = False
+        self.widget = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+        self.widget.add_css_class("audio-section")
+
+        heading = Gtk.Box(spacing=8)
+        icon = Gtk.Image.new_from_icon_name(icon_name)
+        icon.set_pixel_size(18)
+        icon.add_css_class("section-icon")
+        heading.append(icon)
+        label = Gtk.Label(label=title, xalign=0)
+        label.add_css_class("section-title")
+        label.set_hexpand(True)
+        heading.append(label)
+        self.status = Gtk.Label(label="", xalign=1)
+        self.status.add_css_class("section-status")
+        heading.append(self.status)
+        self.widget.append(heading)
+
+        self.device_button = Gtk.Button()
+        self.device_button.add_css_class("device-selector")
+        self.device_button.set_tooltip_text(
+            f"Select {'an output' if kind == 'sink' else 'a microphone'} device"
+        )
+        device_row = Gtk.Box(spacing=10)
+        text = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=3)
+        text.set_hexpand(True)
+        self.device_label = Gtk.Label(label="Loading audio devices…", xalign=0)
+        self.device_label.set_ellipsize(Pango.EllipsizeMode.END)
+        self.device_label.set_max_width_chars(29)
+        self.device_label.add_css_class("device-name")
+        self.device_detail = Gtk.Label(label="", xalign=0)
+        self.device_detail.set_ellipsize(Pango.EllipsizeMode.END)
+        self.device_detail.set_max_width_chars(35)
+        self.device_detail.add_css_class("device-detail")
+        text.append(self.device_label)
+        text.append(self.device_detail)
+        device_row.append(text)
+        self.chevron = Gtk.Image.new_from_icon_name("pan-down-symbolic")
+        self.chevron.add_css_class("device-chevron")
+        device_row.append(self.chevron)
+        self.device_button.set_child(device_row)
+        self.device_button.connect("clicked", self.toggle_devices)
+        self.widget.append(self.device_button)
+
+        # Inline lists avoid an unthemed native popover and keep input on the
+        # same layer surface as the sliders and outside-click dismissal.
+        self.revealer = Gtk.Revealer()
+        self.revealer.set_transition_type(Gtk.RevealerTransitionType.SLIDE_DOWN)
+        self.revealer.set_transition_duration(100)
+        self.list_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=3)
+        self.list_box.add_css_class("device-list")
+        scroll = Gtk.ScrolledWindow()
+        scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        scroll.set_propagate_natural_height(True)
+        scroll.set_max_content_height(180)
+        scroll.set_child(self.list_box)
+        self.revealer.set_child(scroll)
+        self.widget.append(self.revealer)
+
+        volume_row = Gtk.Box(spacing=9)
+        self.mute_button = Gtk.Button()
+        self.mute_button.add_css_class("mute-button")
+        self.mute_icon = Gtk.Image.new_from_icon_name(icon_name)
+        self.mute_icon.set_pixel_size(18)
+        self.mute_button.set_child(self.mute_icon)
+        self.mute_button.connect("clicked", self.toggle_mute)
+        volume_row.append(self.mute_button)
+        self.scale = Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, 0, 100, 1)
+        self.scale.set_draw_value(False)
+        self.scale.set_round_digits(0)
+        self.scale.set_hexpand(True)
+        self.scale.set_tooltip_text("Volume, from 0% to 100%")
+        self.scale.connect("value-changed", self.volume_changed)
+        gesture = Gtk.GestureClick()
+        gesture.set_propagation_phase(Gtk.PropagationPhase.CAPTURE)
+        gesture.connect("pressed", self.begin_drag)
+        gesture.connect("released", self.end_drag)
+        gesture.connect("cancel", self.end_drag)
+        self.scale.add_controller(gesture)
+        volume_row.append(self.scale)
+        self.percent = Gtk.Label(label="—", xalign=1)
+        self.percent.set_width_chars(4)
+        self.percent.add_css_class("volume-value")
+        volume_row.append(self.percent)
+        self.widget.append(volume_row)
+        self.set_sensitive(False)
+
+    def set_sensitive(self, enabled: bool) -> None:
+        self.device_button.set_sensitive(enabled and bool(self.items))
+        self.scale.set_sensitive(enabled and self.name is not None)
+        self.mute_button.set_sensitive(enabled and self.name is not None)
+
+    def toggle_devices(self, *_args) -> None:
+        expanded = not self.revealer.get_reveal_child()
+        for controls in self.panel.controls.values():
+            controls.revealer.set_reveal_child(False)
+            controls.chevron.set_from_icon_name("pan-down-symbolic")
+        self.revealer.set_reveal_child(expanded)
+        self.chevron.set_from_icon_name("pan-up-symbolic" if expanded else "pan-down-symbolic")
+
+    def render(self, state: Snapshot) -> None:
+        self.updating = True
+        try:
+            self.items = state.devices(self.kind)
+            selected = state.selected(self.kind)
+            self.name = selected.name if selected else None
+            rows_key = tuple(
+                (item.name, item.label, item.available, item.name == self.name)
+                for item in self.items
+            )
+            if rows_key != self.rows_key:
+                self.rows_key = rows_key
+                child = self.list_box.get_first_child()
+                while child is not None:
+                    next_child = child.get_next_sibling()
+                    self.list_box.remove(child)
+                    child = next_child
+                for item in self.items:
+                    button = Gtk.Button()
+                    button.add_css_class("device-option")
+                    if item.name == self.name:
+                        button.add_css_class("selected")
+                    row = Gtk.Box(spacing=8)
+                    check = Gtk.Image.new_from_icon_name("object-select-symbolic")
+                    check.set_opacity(1 if item.name == self.name else 0)
+                    row.append(check)
+                    label = Gtk.Label(label=item.label, xalign=0)
+                    label.set_hexpand(True)
+                    label.set_ellipsize(Pango.EllipsizeMode.END)
+                    label.set_max_width_chars(31)
+                    row.append(label)
+                    button.set_child(row)
+                    button.set_tooltip_text(
+                        item.label if item.available else f"{item.label} is unavailable"
+                    )
+                    button.set_sensitive(item.available)
+                    button.connect("clicked", self.choose_device, item.name)
+                    self.list_box.append(button)
+            self.device_label.set_label(
+                selected.label
+                if selected
+                else "No output device"
+                if self.kind == "sink"
+                else "No microphone"
+            )
+            self.device_detail.set_label(selected.detail if selected else "Connect an audio device")
+            self.device_button.set_tooltip_text(selected.label if selected else "No audio device")
+            self.set_sensitive(True)
+            if selected is None:
+                self.status.set_label("")
+                self.percent.set_label("—")
+                return
+            self.status.set_label("Muted" if selected.muted else "")
+            self.status.set_visible(selected.muted)
+            if selected.muted:
+                self.mute_button.add_css_class("muted")
+                self.scale.add_css_class("muted")
+            else:
+                self.mute_button.remove_css_class("muted")
+                self.scale.remove_css_class("muted")
+            self.mute_icon.set_from_icon_name(
+                ("audio-volume-muted-symbolic" if selected.muted else "audio-volume-high-symbolic")
+                if self.kind == "sink"
+                else ("microphone-disabled-symbolic" if selected.muted else "audio-input-microphone-symbolic")
+            )
+            self.mute_button.set_tooltip_text(
+                f"{'Unmute' if selected.muted else 'Mute'} {'output' if self.kind == 'sink' else 'microphone'}"
+            )
+            # Never pull the thumb backwards while a user drags it or while an
+            # asynchronous volume change is still pending.
+            if not self.dragging and self.kind not in self.panel.volume_pending:
+                self.scale.set_value(min(100, selected.volume))
+                self.percent.set_label(f"{selected.volume:.0f}%")
+        finally:
+            self.updating = False
+
+    def begin_drag(self, *_args) -> None:
+        self.dragging = True
+
+    def end_drag(self, *_args) -> None:
+        self.dragging = False
+
+    def volume_changed(self, scale: Gtk.Scale) -> None:
+        if self.updating or self.name is None:
+            return
+        value = round(scale.get_value())
+        self.percent.set_label(f"{value}%")
+        self.panel.queue_volume(self.kind, self.name, value)
+
+    def toggle_mute(self, *_args) -> None:
+        if self.name:
+            name = self.name
+            self.panel.run_operation(lambda: self.panel.backend.toggle_mute(self.kind, name))
+
+    def choose_device(self, _button, name: str) -> None:
+        self.revealer.set_reveal_child(False)
+        self.chevron.set_from_icon_name("pan-down-symbolic")
+        self.panel.run_operation(lambda: self.panel.backend.select_device(self.kind, name))
+
+
+class AudioPanel(Gtk.Application):
+    def __init__(self) -> None:
+        super().__init__(application_id=APP_ID, flags=Gio.ApplicationFlags.HANDLES_COMMAND_LINE)
+        self.backend = Backend()
+        self.executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="audio-panel")
+        self.window = None
+        self.card_frame = None
+        self.error_label = None
+        self.controls: dict[str, AudioControls] = {}
+        self.state: Snapshot | None = None
+        self.read_pending = False
+        self.operations = 0
+        self.volume_pending: dict[str, tuple[str, int]] = {}
+        self.volume_timers: dict[str, int] = {}
+        self.volume_inflight: set[str] = set()
+        self.poll_timer = 0
+        self.keep_alive = False
+        self.stopped = False
+        self.bus = None
+        self.service_error = False
+
+    def do_startup(self) -> None:
+        Gtk.Application.do_startup(self)
+        provider = Gtk.CssProvider()
+        style_path = resolve_style_path("audio", _SCRIPT_DIR)
+        try:
+            provider.load_from_path(str(style_path))
+        except GLib.Error as error:
+            print(f"waybar-audio-panel: could not load {style_path}: {error}", file=sys.stderr)
+        display = Gdk.Display.get_default()
+        if display is not None:
+            Gtk.StyleContext.add_provider_for_display(
+                display, provider, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION
+            )
+        for name, callback in (("toggle", self.toggle), ("close", self.dismiss)):
+            action = Gio.SimpleAction.new(name, None)
+            action.connect("activate", callback)
+            self.add_action(action)
+        for sig in (signal.SIGTERM, signal.SIGINT):
+            GLibUnix.signal_add(GLib.PRIORITY_DEFAULT, sig, self.stop)
+        Gio.bus_get(Gio.BusType.SESSION, None, self.bus_ready)
+        if self.get_flags() & Gio.ApplicationFlags.IS_SERVICE:
+            self.keep_alive = True
+            self.hold()
+        self.window = self.build_window()
+        self.refresh()
+
+    def bus_ready(self, _source, result) -> None:
+        try:
+            self.bus = Gio.bus_get_finish(result)
+            self.notification_call("RemoveInhibitor", GLib.Variant("(s)", (APP_ID,)))
+            if self.visible():
+                self.suppress_notifications()
+        except GLib.Error:
+            pass
+
+    def do_command_line(self, command_line) -> int:
+        arguments = command_line.get_arguments()[1:]
+        if arguments:
+            command_line.printerr_literal(
+                "Usage: waybar-audio-panel [--gapplication-service | --check]\n"
+            )
+            return 2
+        self.activate()
+        return 0
+
+    def visible(self) -> bool:
+        return self.window is not None and self.window.get_visible()
+
+    def toggle(self, *_args) -> None:
+        self.activate()
+
+    def do_activate(self) -> None:
+        if self.visible():
+            self.dismiss()
+            return
+        for controls in self.controls.values():
+            controls.revealer.set_reveal_child(False)
+            controls.chevron.set_from_icon_name("pan-down-symbolic")
+        self.error_label.set_visible(False)
+        if self.card_frame is not None:
+            margin_start, margin_top = resolve_popup_position(CARD_WIDTH, FALLBACK_RIGHT_OFFSET)
+            self.card_frame.set_margin_start(margin_start)
+            self.card_frame.set_margin_top(margin_top)
+        self.window.present()
+        self.window.add_tick_callback(self.after_first_frame)
+        self.refresh()
+        if not self.poll_timer:
+            self.poll_timer = GLib.timeout_add(500, self.poll)
+
+    def after_first_frame(self, *_args) -> bool:
+        GLib.idle_add(self.suppress_if_visible)
+        return GLib.SOURCE_REMOVE
+
+    def build_window(self) -> Gtk.ApplicationWindow:
+        window = Gtk.ApplicationWindow(application=self)
+        window.set_name("audio-overlay")
+        window.set_title("Audio")
+        display = Gdk.Display.get_default()
+        if (
+            display is not None
+            and display.__gtype__.name == "GdkWaylandDisplay"
+            and Gtk4LayerShell.is_supported()
+        ):
+            Gtk4LayerShell.init_for_window(window)
+            Gtk4LayerShell.set_namespace(window, NAMESPACE)
+            Gtk4LayerShell.set_layer(window, Gtk4LayerShell.Layer.OVERLAY)
+            Gtk4LayerShell.set_exclusive_zone(window, 0)
+            Gtk4LayerShell.set_keyboard_mode(window, Gtk4LayerShell.KeyboardMode.EXCLUSIVE)
+            for edge in (
+                Gtk4LayerShell.Edge.TOP,
+                Gtk4LayerShell.Edge.RIGHT,
+                Gtk4LayerShell.Edge.BOTTOM,
+                Gtk4LayerShell.Edge.LEFT,
+            ):
+                Gtk4LayerShell.set_anchor(window, edge, True)
+
+        overlay = Gtk.Overlay()
+        backdrop = Gtk.Box()
+        backdrop.set_hexpand(True)
+        backdrop.set_vexpand(True)
+        outside_click = Gtk.GestureClick()
+        outside_click.connect("pressed", self.dismiss)
+        backdrop.add_controller(outside_click)
+        overlay.set_child(backdrop)
+
+        frame = Gtk.Box()
+        frame.set_name("audio-card-frame")
+        frame.set_halign(Gtk.Align.START)
+        frame.set_valign(Gtk.Align.START)
+        frame.set_margin_top(8)
+        frame.set_margin_start(14)
+        frame.set_margin_end(14)
+        frame.set_margin_bottom(14)
+        frame.set_size_request(CARD_WIDTH, -1)
+        self.card_frame = frame
+        card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=16)
+        card.set_name("audio-card")
+        card.set_hexpand(True)
+        frame.append(card)
+        overlay.add_overlay(frame)
+
+        header = Gtk.Box(spacing=10)
+        header.add_css_class("audio-header")
+        title_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=3)
+        title_box.set_hexpand(True)
+        title = Gtk.Label(label="Audio", xalign=0)
+        title.add_css_class("audio-title")
+        subtitle = Gtk.Label(label="Devices and volume", xalign=0)
+        subtitle.add_css_class("audio-subtitle")
+        title_box.append(title)
+        title_box.append(subtitle)
+        header.append(title_box)
+        close = Gtk.Button(label="ESC")
+        close.add_css_class("escape-hint")
+        close.set_tooltip_text("Close audio controls")
+        close.connect("clicked", self.dismiss)
+        header.append(close)
+        card.append(header)
+        self.controls["sink"] = AudioControls(self, "sink", "Output", "audio-volume-high-symbolic")
+        self.controls["source"] = AudioControls(
+            self, "source", "Microphone", "audio-input-microphone-symbolic"
+        )
+        card.append(self.controls["sink"].widget)
+        card.append(Gtk.Separator(orientation=Gtk.Orientation.HORIZONTAL))
+        card.append(self.controls["source"].widget)
+        self.error_label = Gtk.Label(xalign=0)
+        self.error_label.set_wrap(True)
+        self.error_label.set_max_width_chars(39)
+        self.error_label.add_css_class("audio-error")
+        self.error_label.set_visible(False)
+        card.append(self.error_label)
+
+        advanced = Gtk.Button()
+        advanced.add_css_class("advanced-button")
+        row = Gtk.Box(spacing=8)
+        row.append(Gtk.Image.new_from_icon_name("preferences-system-symbolic"))
+        label = Gtk.Label(label="Advanced audio settings", xalign=0)
+        label.set_hexpand(True)
+        row.append(label)
+        row.append(Gtk.Image.new_from_icon_name("go-next-symbolic"))
+        advanced.set_child(row)
+        advanced.connect("clicked", self.open_advanced)
+        card.append(advanced)
+
+        key = Gtk.EventControllerKey()
+        key.connect("key-pressed", self.key_pressed)
+        window.add_controller(key)
+        window.connect("close-request", self.close_requested)
+        window.set_child(overlay)
+        return window
+
+    def submit(self, work, callback) -> None:
+        future = self.executor.submit(work)
+
+        def completed(result) -> None:
+            try:
+                value, error = result.result(), None
+            except Exception as exception:
+                value, error = None, exception
+            if not self.stopped:
+                GLib.idle_add(callback, value, error)
+
+        future.add_done_callback(completed)
+
+    def refresh(self) -> None:
+        if self.stopped or self.read_pending or self.operations:
+            return
+        self.read_pending = True
+        self.submit(self.backend.snapshot, self.read_finished)
+
+    def read_finished(self, state, error) -> bool:
+        self.read_pending = False
+        if self.stopped:
+            return GLib.SOURCE_REMOVE
+        if error:
+            self.service_error = True
+            self.show_error("The audio service is unavailable. Controls will retry.")
+            for controls in self.controls.values():
+                controls.set_sensitive(False)
+        else:
+            if self.service_error:
+                self.error_label.set_visible(False)
+                self.service_error = False
+            self.state = state
+            # A read started before a user action must not overwrite that action.
+            if not self.operations:
+                for controls in self.controls.values():
+                    controls.render(state)
+        return GLib.SOURCE_REMOVE
+
+    def poll(self) -> bool:
+        if not self.visible():
+            self.poll_timer = 0
+            return GLib.SOURCE_REMOVE
+        self.refresh()
+        return GLib.SOURCE_CONTINUE
+
+    def run_operation(self, work, finished=None) -> None:
+        self.operations += 1
+        self.error_label.set_visible(False)
+
+        def done(value, error) -> bool:
+            self.operations -= 1
+            if error:
+                self.show_error(str(error))
+            elif value:
+                self.show_error(value)
+            if finished:
+                finished()
+            self.refresh()
+            return GLib.SOURCE_REMOVE
+
+        self.submit(work, done)
+
+    def queue_volume(self, kind: str, name: str, value: int) -> None:
+        self.volume_pending[kind] = (name, value)
+        if kind in self.volume_timers:
+            GLib.source_remove(self.volume_timers.pop(kind))
+        self.volume_timers[kind] = GLib.timeout_add(45, self.send_volume, kind)
+
+    def send_volume(self, kind: str) -> bool:
+        self.volume_timers.pop(kind, None)
+        if kind in self.volume_inflight or kind not in self.volume_pending:
+            return GLib.SOURCE_REMOVE
+        pending = self.volume_pending[kind]
+        name, value = pending
+        self.volume_inflight.add(kind)
+
+        def finished() -> None:
+            self.volume_inflight.discard(kind)
+            if self.volume_pending.get(kind) == pending:
+                self.volume_pending.pop(kind, None)
+            elif kind in self.volume_pending and kind not in self.volume_timers:
+                self.send_volume(kind)
+
+        self.run_operation(lambda: self.backend.set_volume(kind, name, value), finished)
+        return GLib.SOURCE_REMOVE
+
+    def show_error(self, text: str) -> None:
+        self.error_label.set_label(text)
+        self.error_label.set_visible(True)
+
+    def open_advanced(self, *_args) -> None:
+        custom = os.environ.get("WAYBAR_AUDIO_MIXER_CMD", "").strip()
+        cmd = shlex.split(custom) if custom else [shutil.which("pavucontrol") or "/usr/bin/pavucontrol"]
+        try:
+            Gio.Subprocess.new(cmd, Gio.SubprocessFlags.NONE)
+        except GLib.Error:
+            self.show_error("The advanced audio settings app could not start.")
+            return
+        self.dismiss()
+
+    def key_pressed(self, _controller, keyval, _keycode, _state) -> bool:
+        if keyval == Gdk.KEY_Escape:
+            self.dismiss()
+            return True
+        return False
+
+    def close_requested(self, *_args) -> bool:
+        self.dismiss()
+        return True
+
+    def dismiss(self, *_args) -> None:
+        if self.window:
+            self.window.set_visible(False)
+        if self.poll_timer:
+            GLib.source_remove(self.poll_timer)
+            self.poll_timer = 0
+        self.notification_call("RemoveInhibitor", GLib.Variant("(s)", (APP_ID,)))
+        if not self.keep_alive:
+            self.quit()
+
+    def notification_call(self, method: str, parameters=None, wait=False) -> None:
+        if self.bus is not None:
+            if wait:
+                try:
+                    self.bus.call_sync(
+                        "org.erikreider.swaync.cc",
+                        "/org/erikreider/swaync/cc",
+                        "org.erikreider.swaync.cc",
+                        method,
+                        parameters,
+                        None,
+                        Gio.DBusCallFlags.NO_AUTO_START,
+                        750,
+                        None,
+                    )
+                except GLib.Error:
+                    pass
+                return
+            self.bus.call(
+                "org.erikreider.swaync.cc",
+                "/org/erikreider/swaync/cc",
+                "org.erikreider.swaync.cc",
+                method,
+                parameters,
+                None,
+                Gio.DBusCallFlags.NO_AUTO_START,
+                750,
+                None,
+                self.notification_finished,
+            )
+
+    @staticmethod
+    def notification_finished(bus, result) -> None:
+        try:
+            bus.call_finish(result)
+        except GLib.Error:
+            pass
+
+    def suppress_if_visible(self) -> bool:
+        if self.visible():
+            self.suppress_notifications()
+        return GLib.SOURCE_REMOVE
+
+    def suppress_notifications(self) -> None:
+        self.notification_call("AddInhibitor", GLib.Variant("(s)", (APP_ID,)))
+        self.notification_call("HideAllNotifications")
+        self.notification_call("SetVisibility", GLib.Variant("(b)", (False,)))
+
+    def stop(self) -> bool:
+        self.dismiss()
+        self.quit()
+        return GLib.SOURCE_REMOVE
+
+    def do_shutdown(self) -> None:
+        self.stopped = True
+        # The user's final slider value still applies if they close immediately.
+        for kind, pending in self.volume_pending.items():
+            if kind not in self.volume_inflight:
+                self.executor.submit(self.backend.set_volume, kind, *pending)
+        self.notification_call("RemoveInhibitor", GLib.Variant("(s)", (APP_ID,)), wait=True)
+        self.executor.shutdown(wait=False)
+        Gtk.Application.do_shutdown(self)
+
+
+if __name__ == "__main__":
+    raise SystemExit(AudioPanel().run(sys.argv))

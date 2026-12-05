@@ -1,0 +1,71 @@
+// Merge into ~/.config/waybar/config.jsonc, then add "group/connectivity"
+// and/or "custom/power" to a module list, e.g.:
+//   "modules-right": ["group/connectivity", "tray", "custom/power"]
+//
+// Pick and choose: delete any module you do not install from the group below.
+{
+    "group/connectivity": {
+        "orientation": "horizontal",
+        "modules": [
+            "network",
+            "bluetooth",
+            "pulseaudio"
+        ]
+    },
+
+    "network": {
+        "format-wifi": "{icon}",
+        "format-ethernet": "",
+        "format-disconnected": "󰤮",
+        "format-icons": ["󰤯", "󰤟", "󰤢", "󰤥", "󰤨"],
+        "on-click": "gapplication action org.waybar.WifiPanel toggle",
+        "tooltip-format": "{essid} ({signalStrength}%) | {ipaddr}\nClick for Wi-Fi controls",
+        "tooltip-format-disconnected": "Wi-Fi disconnected\nClick for Wi-Fi controls",
+        "interval": 2
+    },
+
+    "bluetooth": {
+        "format": "󰂯",
+        "format-on": "󰂯",
+        "format-connected": "󰂱",
+        "format-connected-battery": "󰂱",
+        "format-off": "󰂲",
+        "format-disabled": "󰂲",
+        "format-no-controller": "󰂲",
+        "tooltip": true,
+        "tooltip-format": "Bluetooth · {status}\nClick to open Bluetooth controls",
+        "tooltip-format-on": "Bluetooth is on\nNo devices connected\nClick to open Bluetooth controls",
+        "tooltip-format-off": "Bluetooth is off\nClick to open Bluetooth controls",
+        "tooltip-format-disabled": "Bluetooth is disabled\nClick to open Bluetooth controls",
+        "tooltip-format-connected": "Bluetooth · {num_connections} connected\n{device_enumerate}",
+        "tooltip-format-connected-battery": "Bluetooth · {num_connections} connected\n{device_enumerate}",
+        "tooltip-format-enumerate-connected": "{device_alias}",
+        "tooltip-format-enumerate-connected-battery": "{device_alias} ({device_battery_percentage}%)",
+        "on-click": "gapplication action org.waybar.BluetoothPanel toggle"
+    },
+
+    "pulseaudio": {
+        "format": "{icon} <span font='6'> </span>{volume}%",
+        "format-bluetooth": "{icon} <span font='6'> </span>{volume}%",
+        "format-muted": " Muted",
+        "format-icons": {
+            "headphone": "",
+            "hands-free": "",
+            "headset": "",
+            "phone": "",
+            "portable": "",
+            "car": "",
+            "default": ["", ""]
+        },
+        "scroll-step": 1,
+        "on-click": "gapplication action org.waybar.AudioPanel toggle",
+        "on-click-right": "pavucontrol"
+    },
+
+    "custom/power": {
+        "format": "",
+        "on-click": "gapplication action org.waybar.SessionMenu toggle",
+        "tooltip": true,
+        "tooltip-format": "Session controls"
+    }
+}

@@ -1,0 +1,11 @@
+[Unit]
+Description=Waybar GTK 4 Wi-Fi control panel
+After=graphical-session.target
+PartOf=graphical-session.target
+
+[Service]
+Type=dbus
+BusName=org.waybar.WifiPanel
+ExecStart=%h/.local/bin/waybar-wifi-panel --gapplication-service
+Restart=on-failure
+RestartSec=2

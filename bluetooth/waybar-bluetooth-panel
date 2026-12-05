@@ -1,0 +1,1133 @@
+#!/usr/bin/env python3
+"""A warm GTK 4 layer-shell Bluetooth control panel for Waybar."""
+
+from __future__ import annotations
+
+import json
+import os
+import signal
+import sys
+from pathlib import Path
+from typing import Any
+
+_XDG_CONFIG_HOME = Path(os.environ.get("XDG_CONFIG_HOME") or (Path.home() / ".config"))
+_SUITE_CONFIG_DIR = _XDG_CONFIG_HOME / "waybar-system-panels"
+_SCRIPT_DIR = Path(__file__).resolve().parent
+for _candidate in (
+    _SUITE_CONFIG_DIR / "bluetooth",
+    _SUITE_CONFIG_DIR / "common",
+    _SCRIPT_DIR,
+    _SCRIPT_DIR.parent / "common",
+):
+    if _candidate.is_dir() and str(_candidate) not in sys.path:
+        sys.path.insert(0, str(_candidate))
+
+from bluez_backend import (  # noqa: E402
+    AgentPrompt,
+    BluetoothDevice,
+    BluetoothError,
+    BlueZClient,
+    PanelSnapshot,
+    format_rssi,
+)
+from panel_common import (  # noqa: E402
+    ensure_layer_shell,
+    resolve_popup_position,
+    resolve_style_path,
+)
+
+
+def _run_check(show_all: bool = False) -> int:
+    client = BlueZClient()
+    client.connect_sync()
+    snap = client.snapshot(show_unnamed=show_all)
+    print(
+        json.dumps(
+            {
+                "adapter": (
+                    {
+                        "path": snap.adapter.path,
+                        "alias": snap.adapter.alias,
+                        "address": snap.adapter.address,
+                        "powered": snap.adapter.powered,
+                        "discovering": snap.adapter.discovering,
+                        "pairable": snap.adapter.pairable,
+                    }
+                    if snap.adapter
+                    else None
+                ),
+                "connected": [
+                    {"name": d.display_name, "address": d.address, "battery": d.battery}
+                    for d in snap.connected
+                ],
+                "paired": [
+                    {"name": d.display_name, "address": d.address}
+                    for d in snap.paired
+                ],
+                "nearby_named": [
+                    {"name": d.display_name, "address": d.address, "rssi": d.rssi}
+                    for d in snap.nearby
+                ],
+                "unnamed_nearby_count": snap.unnamed_nearby_count,
+            },
+            indent=2,
+        )
+    )
+    client.shutdown()
+    return 0
+
+
+# Read-only diagnostics need neither GTK nor a display.
+# Layer-shell must be loaded before PyGObject loads libwayland-client.
+if __name__ == "__main__":
+    if "--check" in sys.argv:
+        raise SystemExit(_run_check(show_all="--all" in sys.argv))
+    ensure_layer_shell(
+        "WAYBAR_BLUETOOTH_PANEL_LAYER_SHELL",
+        "waybar-bluetooth-panel",
+        __file__,
+        sys.argv[1:],
+    )
+
+import gi  # noqa: E402
+
+gi.require_version("Gdk", "4.0")
+gi.require_version("Gtk", "4.0")
+gi.require_version("Gtk4LayerShell", "1.0")
+gi.require_version("GLibUnix", "2.0")
+from gi.repository import Gdk, Gio, GLib, GLibUnix, Gtk, Gtk4LayerShell, Pango  # noqa: E402
+
+
+APP_ID = "org.waybar.BluetoothPanel"
+NAMESPACE = "waybar-bluetooth-panel"
+CARD_WIDTH = 390
+FALLBACK_RIGHT_OFFSET = 405
+SCAN_DURATION_SECONDS = 30
+FORGET_ARM_TIMEOUT_MS = 4000
+
+
+def _clear_box(box: Gtk.Box) -> None:
+    child = box.get_first_child()
+    while child is not None:
+        nxt = child.get_next_sibling()
+        box.remove(child)
+        child = nxt
+
+
+class BluetoothPanel(Gtk.Application):
+    def __init__(self) -> None:
+        super().__init__(application_id=APP_ID, flags=Gio.ApplicationFlags.HANDLES_COMMAND_LINE)
+        self.client = BlueZClient(
+            on_change=self.on_bluez_change,
+            on_agent_prompt=self.on_agent_prompt,
+        )
+        self.window: Gtk.ApplicationWindow | None = None
+        self.session_bus: Gio.DBusConnection | None = None
+        self.keep_alive = False
+        self.stopped = False
+        self.bluez_connected = False
+
+        # UI state
+        self.show_unnamed = False
+        self.busy_devices: dict[str, str] = {}  # device_path -> "connecting"|"disconnecting"|"pairing"|"removing"
+        self.armed_forget_path: str | None = None
+        self.forget_timer_id = 0
+        self.scan_timer_id = 0
+        self.power_updating = False
+        self.power_busy = False
+        self.active_prompt: AgentPrompt | None = None
+        self.last_paired_render_key: Any = None
+        self.last_nearby_render_key: Any = None
+
+        # Widgets
+        self.card_frame: Gtk.Box | None = None
+        self.subtitle_label: Gtk.Label | None = None
+        self.power_switch: Gtk.Switch | None = None
+        self.auth_box: Gtk.Box | None = None
+        self.auth_title: Gtk.Label | None = None
+        self.auth_detail: Gtk.Label | None = None
+        self.auth_code_label: Gtk.Label | None = None
+        self.auth_entry: Gtk.Entry | None = None
+        self.auth_confirm_btn: Gtk.Button | None = None
+        self.auth_cancel_btn: Gtk.Button | None = None
+        self.paired_status_label: Gtk.Label | None = None
+        self.paired_list: Gtk.Box | None = None
+        self.scan_button: Gtk.Button | None = None
+        self.scan_spinner: Gtk.Spinner | None = None
+        self.scan_btn_label: Gtk.Label | None = None
+        self.nearby_list: Gtk.Box | None = None
+        self.unnamed_toggle_btn: Gtk.Button | None = None
+        self.error_label: Gtk.Label | None = None
+        self.off_notice: Gtk.Label | None = None
+        self.content_sections: Gtk.Box | None = None
+
+    def do_startup(self) -> None:
+        Gtk.Application.do_startup(self)
+
+        provider = Gtk.CssProvider()
+        style_path = resolve_style_path("bluetooth", _SCRIPT_DIR)
+        try:
+            provider.load_from_path(str(style_path))
+        except GLib.Error as error:
+            print(f"waybar-bluetooth-panel: could not load {style_path}: {error}", file=sys.stderr)
+        display = Gdk.Display.get_default()
+        if display is not None:
+            Gtk.StyleContext.add_provider_for_display(
+                display, provider, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION
+            )
+
+        for name, callback in (("toggle", self.toggle), ("close", self.dismiss)):
+            action = Gio.SimpleAction.new(name, None)
+            action.connect("activate", callback)
+            self.add_action(action)
+
+        for sig in (signal.SIGTERM, signal.SIGINT):
+            GLibUnix.signal_add(GLib.PRIORITY_DEFAULT, sig, self.stop)
+
+        Gio.bus_get(Gio.BusType.SESSION, None, self.session_bus_ready)
+
+        if self.get_flags() & Gio.ApplicationFlags.IS_SERVICE:
+            self.keep_alive = True
+            self.hold()
+
+        self.window = self.build_window()
+        self.ensure_bluez_connected()
+        self.render()
+
+    def session_bus_ready(self, _source, result) -> None:
+        try:
+            self.session_bus = Gio.bus_get_finish(result)
+            self.notification_call("RemoveInhibitor", GLib.Variant("(s)", (APP_ID,)))
+            if self.visible():
+                self.suppress_notifications()
+        except GLib.Error:
+            pass
+
+    def ensure_bluez_connected(self) -> bool:
+        if self.bluez_connected:
+            return True
+        try:
+            self.client.connect_sync()
+            self.bluez_connected = True
+            return True
+        except BluetoothError as error:
+            self.show_error(str(error))
+            return False
+
+    def do_command_line(self, command_line) -> int:
+        arguments = command_line.get_arguments()[1:]
+        if arguments:
+            command_line.printerr_literal(
+                "Usage: waybar-bluetooth-panel [--gapplication-service | --check]\n"
+            )
+            return 2
+        self.activate()
+        return 0
+
+    def visible(self) -> bool:
+        return self.window is not None and self.window.get_visible()
+
+    def toggle(self, *_args) -> None:
+        self.activate()
+
+    def do_activate(self) -> None:
+        if self.visible():
+            self.dismiss()
+            return
+        self.clear_error()
+        self.disarm_forget()
+        if self.ensure_bluez_connected():
+            try:
+                self.client.reload_objects_sync()
+            except BluetoothError as error:
+                self.show_error(str(error))
+        self.last_paired_render_key = None
+        self.last_nearby_render_key = None
+        self.render()
+        if self.card_frame is not None:
+            margin_start, margin_top = resolve_popup_position(CARD_WIDTH, FALLBACK_RIGHT_OFFSET)
+            self.card_frame.set_margin_start(margin_start)
+            self.card_frame.set_margin_top(margin_top)
+        assert self.window is not None
+        self.window.present()
+        self.window.add_tick_callback(self.after_first_frame)
+
+    def after_first_frame(self, *_args) -> bool:
+        GLib.idle_add(self.suppress_if_visible)
+        return GLib.SOURCE_REMOVE
+
+    # ---- Window Layout ----
+
+    def build_window(self) -> Gtk.ApplicationWindow:
+        window = Gtk.ApplicationWindow(application=self)
+        window.set_name("bt-overlay")
+        window.set_title("Bluetooth")
+
+        display = Gdk.Display.get_default()
+        if (
+            display is not None
+            and display.__gtype__.name == "GdkWaylandDisplay"
+            and Gtk4LayerShell.is_supported()
+        ):
+            Gtk4LayerShell.init_for_window(window)
+            Gtk4LayerShell.set_namespace(window, NAMESPACE)
+            Gtk4LayerShell.set_layer(window, Gtk4LayerShell.Layer.OVERLAY)
+            Gtk4LayerShell.set_exclusive_zone(window, 0)
+            Gtk4LayerShell.set_keyboard_mode(window, Gtk4LayerShell.KeyboardMode.EXCLUSIVE)
+            for edge in (
+                Gtk4LayerShell.Edge.TOP,
+                Gtk4LayerShell.Edge.RIGHT,
+                Gtk4LayerShell.Edge.BOTTOM,
+                Gtk4LayerShell.Edge.LEFT,
+            ):
+                Gtk4LayerShell.set_anchor(window, edge, True)
+
+        overlay = Gtk.Overlay()
+        backdrop = Gtk.Box()
+        backdrop.set_hexpand(True)
+        backdrop.set_vexpand(True)
+        outside_click = Gtk.GestureClick()
+        outside_click.connect("pressed", self.dismiss)
+        backdrop.add_controller(outside_click)
+        overlay.set_child(backdrop)
+
+        frame = Gtk.Box()
+        frame.set_name("bt-card-frame")
+        frame.set_halign(Gtk.Align.START)
+        frame.set_valign(Gtk.Align.START)
+        frame.set_margin_top(8)
+        frame.set_margin_start(14)
+        frame.set_margin_end(14)
+        frame.set_margin_bottom(14)
+        frame.set_size_request(CARD_WIDTH, -1)
+        self.card_frame = frame
+
+        card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=14)
+        card.set_name("bt-card")
+        card.set_hexpand(True)
+        frame.append(card)
+        overlay.add_overlay(frame)
+
+        # Header
+        header = Gtk.Box(spacing=10)
+        header.add_css_class("bt-header")
+        title_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=3)
+        title_box.set_hexpand(True)
+        title = Gtk.Label(label="Bluetooth", xalign=0)
+        title.add_css_class("bt-title")
+        self.subtitle_label = Gtk.Label(label="Checking adapter…", xalign=0)
+        self.subtitle_label.add_css_class("bt-subtitle")
+        self.subtitle_label.set_ellipsize(Pango.EllipsizeMode.END)
+        self.subtitle_label.set_max_width_chars(28)
+        title_box.append(title)
+        title_box.append(self.subtitle_label)
+        header.append(title_box)
+
+        self.power_switch = Gtk.Switch()
+        self.power_switch.set_valign(Gtk.Align.CENTER)
+        self.power_switch.add_css_class("bt-power-switch")
+        self.power_switch.set_tooltip_text("Turn Bluetooth on or off")
+        self.power_switch.connect("state-set", self.on_power_toggled)
+        header.append(self.power_switch)
+
+        close = Gtk.Button(label="ESC")
+        close.set_valign(Gtk.Align.CENTER)
+        close.add_css_class("escape-hint")
+        close.set_tooltip_text("Close Bluetooth controls")
+        close.connect("clicked", self.dismiss)
+        header.append(close)
+        card.append(header)
+
+        # Inline Agent Authorization / Passkey Prompt (hidden unless needed)
+        self.auth_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        self.auth_box.add_css_class("auth-card")
+        self.auth_box.set_visible(False)
+
+        self.auth_title = Gtk.Label(xalign=0)
+        self.auth_title.add_css_class("auth-title")
+        self.auth_title.set_wrap(True)
+        self.auth_box.append(self.auth_title)
+
+        self.auth_detail = Gtk.Label(xalign=0)
+        self.auth_detail.add_css_class("auth-detail")
+        self.auth_detail.set_wrap(True)
+        self.auth_detail.set_max_width_chars(38)
+        self.auth_box.append(self.auth_detail)
+
+        self.auth_code_label = Gtk.Label(xalign=0.5)
+        self.auth_code_label.add_css_class("auth-code")
+        self.auth_code_label.set_visible(False)
+        self.auth_box.append(self.auth_code_label)
+
+        self.auth_entry = Gtk.Entry()
+        self.auth_entry.add_css_class("auth-entry")
+        self.auth_entry.set_placeholder_text("Enter PIN or passkey")
+        self.auth_entry.set_visible(False)
+        self.auth_entry.connect("activate", self.on_auth_confirm)
+        self.auth_box.append(self.auth_entry)
+
+        auth_buttons = Gtk.Box(spacing=8)
+        auth_buttons.set_homogeneous(True)
+        self.auth_cancel_btn = Gtk.Button(label="Cancel")
+        self.auth_cancel_btn.add_css_class("auth-cancel-button")
+        self.auth_cancel_btn.connect("clicked", self.on_auth_cancel)
+        auth_buttons.append(self.auth_cancel_btn)
+
+        self.auth_confirm_btn = Gtk.Button(label="Confirm")
+        self.auth_confirm_btn.add_css_class("auth-confirm-button")
+        self.auth_confirm_btn.connect("clicked", self.on_auth_confirm)
+        auth_buttons.append(self.auth_confirm_btn)
+        self.auth_box.append(auth_buttons)
+        card.append(self.auth_box)
+
+        # Adapter off notice
+        self.off_notice = Gtk.Label(
+            label="Bluetooth is off. Turn on the switch above to connect or pair devices.",
+            xalign=0,
+        )
+        self.off_notice.set_wrap(True)
+        self.off_notice.set_max_width_chars(38)
+        self.off_notice.add_css_class("empty-state")
+        self.off_notice.set_visible(False)
+        card.append(self.off_notice)
+
+        # Active sections container
+        self.content_sections = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=14)
+        card.append(self.content_sections)
+
+        # Section 1: Connected & Paired Devices
+        paired_section = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        paired_section.add_css_class("bt-section")
+
+        paired_heading = Gtk.Box(spacing=8)
+        paired_icon = Gtk.Label(label="󰂯")
+        paired_icon.add_css_class("section-icon")
+        paired_icon.add_css_class("section-glyph")
+        paired_icon.set_size_request(18, -1)
+        paired_heading.append(paired_icon)
+        paired_title = Gtk.Label(label="Devices", xalign=0)
+        paired_title.add_css_class("section-title")
+        paired_title.set_hexpand(True)
+        paired_heading.append(paired_title)
+        self.paired_status_label = Gtk.Label(label="", xalign=1)
+        self.paired_status_label.add_css_class("section-status-mint")
+        paired_heading.append(self.paired_status_label)
+        paired_section.append(paired_heading)
+
+        self.paired_list = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        paired_scroll = Gtk.ScrolledWindow()
+        paired_scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        paired_scroll.set_propagate_natural_height(True)
+        paired_scroll.set_max_content_height(225)
+        paired_scroll.set_child(self.paired_list)
+        paired_section.append(paired_scroll)
+        self.content_sections.append(paired_section)
+
+        self.content_sections.append(Gtk.Separator(orientation=Gtk.Orientation.HORIZONTAL))
+
+        # Section 2: Pair New Device (Discovery)
+        nearby_section = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        nearby_section.add_css_class("bt-section")
+
+        nearby_heading = Gtk.Box(spacing=8)
+        nearby_icon = Gtk.Label(label="󰍉")
+        nearby_icon.add_css_class("section-icon")
+        nearby_icon.add_css_class("section-glyph")
+        nearby_icon.set_size_request(18, -1)
+        nearby_heading.append(nearby_icon)
+        nearby_title = Gtk.Label(label="Pair new device", xalign=0)
+        nearby_title.add_css_class("section-title")
+        nearby_title.set_hexpand(True)
+        nearby_heading.append(nearby_title)
+
+        self.scan_button = Gtk.Button()
+        self.scan_button.add_css_class("scan-button")
+        scan_row = Gtk.Box(spacing=6)
+        self.scan_spinner = Gtk.Spinner()
+        self.scan_spinner.set_visible(False)
+        scan_row.append(self.scan_spinner)
+        self.scan_btn_label = Gtk.Label(label="Scan")
+        scan_row.append(self.scan_btn_label)
+        self.scan_button.set_child(scan_row)
+        self.scan_button.set_tooltip_text("Scan for nearby Bluetooth devices in pairing mode")
+        self.scan_button.connect("clicked", self.on_scan_clicked)
+        nearby_heading.append(self.scan_button)
+        nearby_section.append(nearby_heading)
+
+        self.nearby_list = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=5)
+        nearby_scroll = Gtk.ScrolledWindow()
+        nearby_scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        nearby_scroll.set_propagate_natural_height(True)
+        nearby_scroll.set_max_content_height(242)
+        nearby_scroll.set_child(self.nearby_list)
+        nearby_section.append(nearby_scroll)
+
+        self.unnamed_toggle_btn = Gtk.Button()
+        self.unnamed_toggle_btn.add_css_class("subtle-link-button")
+        self.unnamed_toggle_btn.set_halign(Gtk.Align.START)
+        self.unnamed_toggle_btn.set_visible(False)
+        self.unnamed_toggle_btn.connect("clicked", self.on_toggle_unnamed)
+        nearby_section.append(self.unnamed_toggle_btn)
+
+        self.content_sections.append(nearby_section)
+
+        # Error banner
+        self.error_label = Gtk.Label(xalign=0)
+        self.error_label.set_wrap(True)
+        self.error_label.set_max_width_chars(39)
+        self.error_label.add_css_class("bt-error")
+        self.error_label.set_visible(False)
+        card.append(self.error_label)
+
+        key = Gtk.EventControllerKey()
+        key.connect("key-pressed", self.key_pressed)
+        window.add_controller(key)
+        window.connect("close-request", self.close_requested)
+        window.set_child(overlay)
+        return window
+
+    # ---- Rendering ----
+
+    def on_bluez_change(self) -> None:
+        if self.stopped:
+            return
+        if self.visible():
+            self.render()
+
+    def render(self, snapshot: PanelSnapshot | None = None) -> None:
+        if self.window is None:
+            return
+        if snapshot is not None:
+            snap = snapshot
+        else:
+            snap = (
+                self.client.snapshot(show_unnamed=self.show_unnamed)
+                if self.bluez_connected
+                else PanelSnapshot(None, (), (), (), 0)
+            )
+        adapter = snap.adapter
+
+        assert self.subtitle_label is not None
+        assert self.power_switch is not None
+        assert self.off_notice is not None
+        assert self.content_sections is not None
+
+        self.power_updating = True
+        try:
+            if adapter is None:
+                self.subtitle_label.set_label("No Bluetooth adapter")
+                self.power_switch.set_sensitive(False)
+                self.power_switch.set_active(False)
+                self.power_switch.set_state(False)
+                self.off_notice.set_label("No Bluetooth adapter was detected on this PC.")
+                self.off_notice.set_visible(True)
+                self.content_sections.set_visible(False)
+                return
+
+            self.power_switch.set_sensitive(not self.power_busy)
+            self.power_switch.set_active(adapter.powered)
+            self.power_switch.set_state(adapter.powered)
+
+            if not adapter.powered:
+                self.subtitle_label.set_label(f"Off · {adapter.alias}")
+                self.off_notice.set_label(
+                    "Bluetooth is off. Turn on the switch above to connect or pair devices."
+                )
+                self.off_notice.set_visible(True)
+                self.content_sections.set_visible(False)
+                self._update_scan_button(False)
+                return
+
+            self.off_notice.set_visible(False)
+            self.content_sections.set_visible(True)
+
+            if self.client.is_scanning:
+                self.subtitle_label.set_label(f"Scanning for devices… · {adapter.alias}")
+            elif snap.connected:
+                n = len(snap.connected)
+                self.subtitle_label.set_label(f"{n} connected · {adapter.alias}")
+            else:
+                self.subtitle_label.set_label(f"Ready · {adapter.alias}")
+
+            self._update_scan_button(self.client.is_scanning)
+            self._render_paired_devices(snap)
+            self._render_nearby_devices(snap)
+        finally:
+            self.power_updating = False
+
+    def _update_scan_button(self, scanning: bool) -> None:
+        assert self.scan_button is not None
+        assert self.scan_spinner is not None
+        assert self.scan_btn_label is not None
+        if scanning:
+            self.scan_button.add_css_class("scanning")
+            self.scan_spinner.set_visible(True)
+            self.scan_spinner.start()
+            self.scan_btn_label.set_label("Stop")
+        else:
+            self.scan_button.remove_css_class("scanning")
+            self.scan_spinner.stop()
+            self.scan_spinner.set_visible(False)
+            self.scan_btn_label.set_label("Scan")
+
+    def _render_paired_devices(self, snap: PanelSnapshot) -> None:
+        assert self.paired_status_label is not None
+        assert self.paired_list is not None
+
+        if snap.connected:
+            self.paired_status_label.set_label(f"{len(snap.connected)} active")
+            self.paired_status_label.set_visible(True)
+        else:
+            self.paired_status_label.set_visible(False)
+
+        devices = (*snap.connected, *snap.paired)
+        render_key = (
+            tuple(
+                (
+                    d.path,
+                    d.display_name,
+                    d.connected,
+                    d.battery,
+                    d.symbolic_icon,
+                    self.busy_devices.get(d.path),
+                    self.armed_forget_path == d.path,
+                )
+                for d in devices
+            ),
+        )
+        if render_key == self.last_paired_render_key:
+            return
+        self.last_paired_render_key = render_key
+
+        _clear_box(self.paired_list)
+        if not devices:
+            empty = Gtk.Label(
+                label="No paired devices yet. Scan below to pair a controller, headset, or keyboard.",
+                xalign=0,
+            )
+            empty.set_wrap(True)
+            empty.set_max_width_chars(38)
+            empty.add_css_class("empty-state")
+            self.paired_list.append(empty)
+            return
+
+        for device in devices:
+            self.paired_list.append(self._build_paired_row(device))
+
+    def _build_paired_row(self, device: BluetoothDevice) -> Gtk.Box:
+        busy = self.busy_devices.get(device.path)
+        armed_forget = self.armed_forget_path == device.path
+
+        row = Gtk.Box(spacing=10)
+        row.add_css_class("device-row")
+        row.add_css_class("connected" if device.connected else "paired")
+
+        icon = Gtk.Label(label=device.icon_glyph)
+        icon.set_size_request(24, -1)
+        icon.set_valign(Gtk.Align.CENTER)
+        icon.add_css_class("device-icon")
+        icon.add_css_class("device-glyph")
+        if device.connected:
+            icon.add_css_class("connected")
+        row.append(icon)
+
+        text_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+        text_box.set_hexpand(True)
+        text_box.set_valign(Gtk.Align.CENTER)
+
+        name_label = Gtk.Label(label=device.display_name, xalign=0)
+        name_label.set_ellipsize(Pango.EllipsizeMode.END)
+        name_label.set_max_width_chars(19)
+        name_label.add_css_class("device-name")
+        name_label.set_tooltip_text(f"{device.display_name} ({device.address})")
+        text_box.append(name_label)
+
+        meta_box = Gtk.Box(spacing=6)
+        if busy == "connecting":
+            detail_text = "Connecting…"
+        elif busy == "disconnecting":
+            detail_text = "Disconnecting…"
+        elif busy == "removing":
+            detail_text = "Removing…"
+        elif device.connected:
+            detail_text = "Connected"
+        else:
+            detail_text = "Paired"
+
+        detail_label = Gtk.Label(label=detail_text, xalign=0)
+        detail_label.add_css_class("device-detail")
+        if device.connected and not busy:
+            detail_label.add_css_class("connected")
+        meta_box.append(detail_label)
+
+        if device.connected and device.battery is not None:
+            bat = Gtk.Label(label=f"{device.battery}%")
+            bat.add_css_class("battery-pill")
+            if device.battery <= 20:
+                bat.add_css_class("low")
+            bat.set_tooltip_text(f"Battery level: {device.battery}%")
+            meta_box.append(bat)
+
+        text_box.append(meta_box)
+        row.append(text_box)
+
+        controls = Gtk.Box(spacing=6)
+        controls.set_valign(Gtk.Align.CENTER)
+
+        if not armed_forget:
+            action_btn = Gtk.Button()
+            action_btn.add_css_class("action-pill")
+            if busy in ("connecting", "disconnecting", "removing"):
+                box = Gtk.Box(spacing=5)
+                spinner = Gtk.Spinner()
+                spinner.start()
+                box.append(spinner)
+                action_btn.set_child(box)
+                action_btn.set_sensitive(False)
+            elif device.connected:
+                action_btn.set_label("Disconnect")
+                action_btn.add_css_class("disconnect")
+                action_btn.connect("clicked", self.on_disconnect_clicked, device.path)
+            else:
+                action_btn.set_label("Connect")
+                action_btn.add_css_class("connect")
+                action_btn.connect("clicked", self.on_connect_clicked, device.path)
+            controls.append(action_btn)
+
+        forget_btn = Gtk.Button()
+        forget_btn.add_css_class("forget-button")
+        if armed_forget:
+            forget_btn.set_label("Forget?")
+            forget_btn.add_css_class("armed")
+            forget_btn.set_tooltip_text("Click again to unpair and forget this device")
+        else:
+            trash = Gtk.Image.new_from_icon_name("user-trash-symbolic")
+            trash.set_pixel_size(14)
+            forget_btn.set_child(trash)
+            forget_btn.set_tooltip_text("Forget device")
+        forget_btn.set_sensitive(busy is None)
+        forget_btn.connect("clicked", self.on_forget_clicked, device.adapter_path, device.path)
+        controls.append(forget_btn)
+
+        row.append(controls)
+        return row
+
+    def _render_nearby_devices(self, snap: PanelSnapshot) -> None:
+        assert self.nearby_list is not None
+        assert self.unnamed_toggle_btn is not None
+
+        if snap.unnamed_nearby_count > 0:
+            if self.show_unnamed:
+                self.unnamed_toggle_btn.set_label(
+                    f"Hide {snap.unnamed_nearby_count} unnamed devices"
+                )
+            else:
+                self.unnamed_toggle_btn.set_label(
+                    f"Show {snap.unnamed_nearby_count} unnamed devices"
+                )
+            self.unnamed_toggle_btn.set_visible(True)
+        else:
+            self.unnamed_toggle_btn.set_visible(False)
+
+        render_key = (
+            self.client.is_scanning,
+            tuple(
+                (
+                    d.path,
+                    d.display_name,
+                    d.symbolic_icon,
+                    format_rssi(d.rssi),
+                    self.busy_devices.get(d.path),
+                )
+                for d in snap.nearby
+            ),
+        )
+        if render_key == self.last_nearby_render_key:
+            return
+        self.last_nearby_render_key = render_key
+
+        _clear_box(self.nearby_list)
+        if not snap.nearby:
+            hint_text = (
+                "Scanning… put your device in pairing mode."
+                if self.client.is_scanning
+                else "Put a device in pairing mode, then click Scan."
+            )
+            hint = Gtk.Label(label=hint_text, xalign=0)
+            hint.set_wrap(True)
+            hint.set_max_width_chars(38)
+            hint.add_css_class("empty-state")
+            self.nearby_list.append(hint)
+            return
+
+        for device in snap.nearby:
+            self.nearby_list.append(self._build_nearby_row(device))
+
+    def _build_nearby_row(self, device: BluetoothDevice) -> Gtk.Box:
+        busy = self.busy_devices.get(device.path)
+        any_pairing = any(state == "pairing" for state in self.busy_devices.values())
+
+        row = Gtk.Box(spacing=10)
+        row.add_css_class("device-row")
+        row.add_css_class("nearby")
+
+        icon = Gtk.Label(label=device.icon_glyph)
+        icon.set_size_request(24, -1)
+        icon.set_valign(Gtk.Align.CENTER)
+        icon.add_css_class("device-icon")
+        icon.add_css_class("device-glyph")
+        icon.add_css_class("nearby")
+        row.append(icon)
+
+        text_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+        text_box.set_hexpand(True)
+        text_box.set_valign(Gtk.Align.CENTER)
+
+        name_label = Gtk.Label(label=device.display_name, xalign=0)
+        name_label.set_ellipsize(Pango.EllipsizeMode.END)
+        name_label.set_max_width_chars(21)
+        name_label.add_css_class("device-name")
+        name_label.set_tooltip_text(f"{device.display_name} ({device.address})")
+        text_box.append(name_label)
+
+        signal_text = format_rssi(device.rssi)
+        if busy == "pairing":
+            detail_text = "Pairing…"
+        elif signal_text:
+            detail_text = signal_text
+        else:
+            detail_text = device.address
+
+        detail_label = Gtk.Label(label=detail_text, xalign=0)
+        detail_label.add_css_class("device-detail")
+        text_box.append(detail_label)
+        row.append(text_box)
+
+        if busy == "pairing":
+            cancel_btn = Gtk.Button(label="Cancel")
+            cancel_btn.set_valign(Gtk.Align.CENTER)
+            cancel_btn.add_css_class("action-pill")
+            cancel_btn.add_css_class("disconnect")
+            cancel_btn.connect("clicked", self.on_cancel_pair_clicked)
+            row.append(cancel_btn)
+        else:
+            pair_btn = Gtk.Button(label="Pair")
+            pair_btn.set_valign(Gtk.Align.CENTER)
+            pair_btn.add_css_class("action-pill")
+            pair_btn.add_css_class("pair")
+            pair_btn.set_sensitive(not any_pairing)
+            pair_btn.connect("clicked", self.on_pair_clicked, device.path)
+            row.append(pair_btn)
+
+        return row
+
+    # ---- User Actions ----
+
+    def on_power_toggled(self, switch: Gtk.Switch, state: bool) -> bool:
+        if self.power_updating or self.power_busy:
+            return True
+        snap = self.client.snapshot()
+        if snap.adapter is None:
+            return True
+        self.clear_error()
+        self.disarm_forget()
+        if not state:
+            self.stop_scan()
+        self.power_busy = True
+        switch.set_sensitive(False)
+
+        def done(error: str | None) -> None:
+            self.power_busy = False
+            if error:
+                self.show_error(error)
+            self.render()
+
+        self.client.set_powered(snap.adapter.path, state, done)
+        return True
+
+    def on_scan_clicked(self, *_args) -> None:
+        self.clear_error()
+        self.disarm_forget()
+        if self.client.is_scanning:
+            self.stop_scan()
+            self.render()
+            return
+        snap = self.client.snapshot()
+        if snap.adapter is None or not snap.adapter.powered:
+            return
+
+        def done(error: str | None) -> None:
+            if error:
+                self.show_error(error)
+            else:
+                if self.scan_timer_id:
+                    GLib.source_remove(self.scan_timer_id)
+                self.scan_timer_id = GLib.timeout_add_seconds(
+                    SCAN_DURATION_SECONDS, self._on_scan_timeout
+                )
+            self.render()
+
+        self.client.start_discovery(snap.adapter.path, done)
+
+    def _on_scan_timeout(self) -> bool:
+        self.scan_timer_id = 0
+        self.client.stop_discovery()
+        if self.visible():
+            self.render()
+        return GLib.SOURCE_REMOVE
+
+    def stop_scan(self) -> None:
+        if self.scan_timer_id:
+            GLib.source_remove(self.scan_timer_id)
+            self.scan_timer_id = 0
+        self.client.stop_discovery()
+
+    def on_toggle_unnamed(self, *_args) -> None:
+        self.show_unnamed = not self.show_unnamed
+        self.last_nearby_render_key = None
+        self.render()
+
+    def on_connect_clicked(self, _btn, device_path: str) -> None:
+        self.clear_error()
+        self.disarm_forget()
+        self.busy_devices[device_path] = "connecting"
+        self.render()
+
+        def done(error: str | None) -> None:
+            self.busy_devices.pop(device_path, None)
+            if error:
+                self.show_error(error)
+            self.render()
+
+        self.client.connect_device(device_path, done)
+
+    def on_disconnect_clicked(self, _btn, device_path: str) -> None:
+        self.clear_error()
+        self.disarm_forget()
+        self.busy_devices[device_path] = "disconnecting"
+        self.render()
+
+        def done(error: str | None) -> None:
+            self.busy_devices.pop(device_path, None)
+            if error:
+                self.show_error(error)
+            self.render()
+
+        self.client.disconnect_device(device_path, done)
+
+    def on_forget_clicked(self, _btn, adapter_path: str, device_path: str) -> None:
+        self.clear_error()
+        if self.armed_forget_path != device_path:
+            self.disarm_forget()
+            self.armed_forget_path = device_path
+            self.forget_timer_id = GLib.timeout_add(
+                FORGET_ARM_TIMEOUT_MS, self._on_forget_timeout
+            )
+            self.render()
+            return
+
+        self.disarm_forget()
+        self.busy_devices[device_path] = "removing"
+        self.render()
+
+        def done(error: str | None) -> None:
+            self.busy_devices.pop(device_path, None)
+            if error:
+                self.show_error(error)
+            self.render()
+
+        self.client.remove_device(adapter_path, device_path, done)
+
+    def _on_forget_timeout(self) -> bool:
+        self.forget_timer_id = 0
+        self.armed_forget_path = None
+        if self.visible():
+            self.render()
+        return GLib.SOURCE_REMOVE
+
+    def disarm_forget(self) -> None:
+        if self.forget_timer_id:
+            GLib.source_remove(self.forget_timer_id)
+            self.forget_timer_id = 0
+        self.armed_forget_path = None
+
+    def on_pair_clicked(self, _btn, device_path: str) -> None:
+        self.clear_error()
+        self.disarm_forget()
+        self.busy_devices[device_path] = "pairing"
+        self.render()
+
+        def done(error: str | None) -> None:
+            self.busy_devices.pop(device_path, None)
+            if error:
+                self.show_error(error)
+            self.render()
+
+        self.client.pair_device(device_path, done)
+
+    def on_cancel_pair_clicked(self, *_args) -> None:
+        self.client.cancel_active_pairing()
+
+    # ---- Inline BlueZ Agent Prompts ----
+
+    def on_agent_prompt(self, prompt: AgentPrompt | None) -> None:
+        self.active_prompt = prompt
+        assert self.auth_box is not None
+        assert self.auth_title is not None
+        assert self.auth_detail is not None
+        assert self.auth_code_label is not None
+        assert self.auth_entry is not None
+        assert self.auth_confirm_btn is not None
+        assert self.auth_cancel_btn is not None
+
+        if prompt is None:
+            self.auth_box.set_visible(False)
+            self.auth_entry.set_text("")
+            return
+
+        self.auth_code_label.set_visible(False)
+        self.auth_entry.set_visible(False)
+        self.auth_confirm_btn.set_visible(True)
+        self.auth_cancel_btn.set_label("Cancel")
+
+        if prompt.kind == "confirm":
+            self.auth_title.set_label(f"Pair with {prompt.device_name}?")
+            self.auth_detail.set_label("Confirm that this code matches the device:")
+            self.auth_code_label.set_label(prompt.code)
+            self.auth_code_label.set_visible(True)
+            self.auth_confirm_btn.set_label("Confirm")
+        elif prompt.kind in ("display_passkey", "display_pin"):
+            self.auth_title.set_label(f"Enter code on {prompt.device_name}")
+            self.auth_detail.set_label("Type this code on the device, then press Enter:")
+            self.auth_code_label.set_label(prompt.code)
+            self.auth_code_label.set_visible(True)
+            self.auth_confirm_btn.set_visible(False)
+        elif prompt.kind in ("pin", "passkey"):
+            self.auth_title.set_label(f"Enter {'PIN' if prompt.kind == 'pin' else 'passkey'}")
+            self.auth_detail.set_label(f"Required by {prompt.device_name}:")
+            self.auth_entry.set_text("")
+            self.auth_entry.set_visible(True)
+            self.auth_confirm_btn.set_label("Submit")
+            GLib.idle_add(self.auth_entry.grab_focus)
+        else:
+            self.auth_title.set_label(f"Allow {prompt.device_name}?")
+            self.auth_detail.set_label("Authorize this Bluetooth connection request.")
+            self.auth_confirm_btn.set_label("Allow")
+
+        self.auth_box.set_visible(True)
+
+    def on_auth_confirm(self, *_args) -> None:
+        prompt = self.active_prompt
+        if prompt is None or prompt.respond is None:
+            return
+        value = self.auth_entry.get_text() if self.auth_entry and self.auth_entry.get_visible() else None
+        prompt.respond(True, value)
+
+    def on_auth_cancel(self, *_args) -> None:
+        prompt = self.active_prompt
+        if prompt is not None and prompt.respond is not None:
+            prompt.respond(False, None)
+        else:
+            self.client.cancel_active_pairing()
+
+    # ---- Errors, Window Lifecycle, SwayNC Coordination ----
+
+    def show_error(self, text: str) -> None:
+        if self.error_label is not None:
+            self.error_label.set_label(text)
+            self.error_label.set_visible(True)
+
+    def clear_error(self) -> None:
+        if self.error_label is not None:
+            self.error_label.set_visible(False)
+
+    def key_pressed(self, _controller, keyval, _keycode, _state) -> bool:
+        if keyval == Gdk.KEY_Escape:
+            if self.armed_forget_path is not None:
+                self.disarm_forget()
+                self.render()
+                return True
+            self.dismiss()
+            return True
+        return False
+
+    def close_requested(self, *_args) -> bool:
+        self.dismiss()
+        return True
+
+    def dismiss(self, *_args) -> None:
+        self.disarm_forget()
+        self.stop_scan()
+        self.client.cancel_active_pairing()
+        self.client.unregister_agent()
+        if self.window is not None:
+            self.window.set_visible(False)
+        self.notification_call("RemoveInhibitor", GLib.Variant("(s)", (APP_ID,)))
+        if not self.keep_alive:
+            self.quit()
+
+    def notification_call(self, method: str, parameters=None, wait: bool = False) -> None:
+        if self.session_bus is None:
+            return
+        if wait:
+            try:
+                self.session_bus.call_sync(
+                    "org.erikreider.swaync.cc",
+                    "/org/erikreider/swaync/cc",
+                    "org.erikreider.swaync.cc",
+                    method,
+                    parameters,
+                    None,
+                    Gio.DBusCallFlags.NO_AUTO_START,
+                    750,
+                    None,
+                )
+            except GLib.Error:
+                pass
+            return
+        self.session_bus.call(
+            "org.erikreider.swaync.cc",
+            "/org/erikreider/swaync/cc",
+            "org.erikreider.swaync.cc",
+            method,
+            parameters,
+            None,
+            Gio.DBusCallFlags.NO_AUTO_START,
+            750,
+            None,
+            self.notification_finished,
+        )
+
+    @staticmethod
+    def notification_finished(bus, result) -> None:
+        try:
+            bus.call_finish(result)
+        except GLib.Error:
+            pass
+
+    def suppress_if_visible(self) -> bool:
+        if self.visible():
+            self.suppress_notifications()
+        return GLib.SOURCE_REMOVE
+
+    def suppress_notifications(self) -> None:
+        self.notification_call("AddInhibitor", GLib.Variant("(s)", (APP_ID,)))
+        self.notification_call("HideAllNotifications")
+        self.notification_call("SetVisibility", GLib.Variant("(b)", (False,)))
+
+    def stop(self) -> bool:
+        self.dismiss()
+        self.quit()
+        return GLib.SOURCE_REMOVE
+
+    def do_shutdown(self) -> None:
+        self.stopped = True
+        self.disarm_forget()
+        self.stop_scan()
+        self.client.shutdown()
+        self.notification_call("RemoveInhibitor", GLib.Variant("(s)", (APP_ID,)), wait=True)
+        Gtk.Application.do_shutdown(self)
+
+
+if __name__ == "__main__":
+    raise SystemExit(BluetoothPanel().run(sys.argv))

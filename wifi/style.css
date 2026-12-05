@@ -1,0 +1,426 @@
+@define-color wifi_bg rgba(17, 17, 27, 0.88);
+@define-color wifi_text #ffffff;
+@define-color wifi_muted rgba(255, 255, 255, 0.56);
+@define-color wifi_cyan #33ccff;
+@define-color wifi_mint #00ff99;
+@define-color wifi_amber #ffcc66;
+@define-color wifi_red #ff6666;
+
+* {
+  font-family: "JetBrainsMono Nerd Font", monospace;
+  font-size: 12px;
+}
+
+window#wifi-overlay {
+  background: transparent;
+}
+
+#wifi-card-frame {
+  background: transparent;
+  border: 2px solid transparent;
+  border-image-source: url("../common/gradient-border.svg");
+  border-image-slice: 14;
+  border-image-width: 14px;
+  border-image-repeat: stretch;
+  border-radius: 15px;
+  box-shadow: 0 18px 42px rgba(0, 0, 0, 0.38), 0 6px 16px rgba(0, 0, 0, 0.24);
+}
+
+#wifi-card {
+  color: @wifi_text;
+  background: @wifi_bg;
+  border-radius: 13px;
+  padding: 17px;
+}
+
+.wifi-title {
+  font-size: 17px;
+  font-weight: 700;
+}
+
+.wifi-subtitle {
+  color: @wifi_muted;
+  font-size: 11px;
+  font-weight: 400;
+}
+
+button {
+  background-image: none;
+  box-shadow: none;
+  text-shadow: none;
+  transition: background-color 80ms ease, border-color 80ms ease, color 80ms ease;
+}
+
+button:focus-visible {
+  outline: 1px solid rgba(0, 255, 153, 0.7);
+  outline-offset: 2px;
+}
+
+button.escape-hint {
+  color: rgba(51, 204, 255, 0.78);
+  background: rgba(51, 204, 255, 0.08);
+  border: 1px solid rgba(51, 204, 255, 0.22);
+  border-radius: 6px;
+  min-height: 25px;
+  padding: 2px 7px;
+  font-size: 9px;
+  font-weight: 600;
+}
+
+button.escape-hint:hover {
+  color: @wifi_mint;
+  background: rgba(0, 255, 153, 0.07);
+  border-color: rgba(0, 255, 153, 0.28);
+}
+
+switch.wifi-power-switch {
+  background: rgba(255, 255, 255, 0.12);
+  border: 1px solid rgba(255, 255, 255, 0.18);
+  border-radius: 11px;
+  min-width: 38px;
+  min-height: 20px;
+  padding: 1px;
+}
+
+switch.wifi-power-switch:checked {
+  background: rgba(0, 255, 153, 0.34);
+  border-color: rgba(0, 255, 153, 0.65);
+}
+
+switch.wifi-power-switch slider {
+  background: #ffffff;
+  border-radius: 50%;
+  min-width: 16px;
+  min-height: 16px;
+  margin: 1px;
+}
+
+.section-icon {
+  color: @wifi_cyan;
+}
+
+.section-glyph {
+  font-size: 16px;
+  font-weight: 400;
+}
+
+.section-title {
+  color: @wifi_text;
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.section-status-mint {
+  color: @wifi_mint;
+  font-size: 10px;
+  font-weight: 600;
+}
+
+separator {
+  min-height: 1px;
+  background: rgba(51, 204, 255, 0.15);
+}
+
+/* Network cards */
+.network-row {
+  background: rgba(255, 255, 255, 0.035);
+  border: 1px solid rgba(51, 204, 255, 0.16);
+  border-radius: 9px;
+  padding: 9px 10px;
+}
+
+.network-row.connected {
+  background: rgba(0, 255, 153, 0.065);
+  border-color: rgba(0, 255, 153, 0.28);
+  padding: 10px 11px;
+}
+
+.network-row.nearby {
+  background: rgba(17, 17, 27, 0.36);
+  border-color: rgba(255, 255, 255, 0.08);
+}
+
+.network-icon {
+  color: @wifi_cyan;
+}
+
+.network-glyph {
+  font-size: 18px;
+  font-weight: 400;
+}
+
+.network-icon.connected {
+  color: @wifi_mint;
+}
+
+.network-icon.dim {
+  color: rgba(255, 255, 255, 0.36);
+}
+
+.network-name {
+  color: @wifi_text;
+  font-size: 12px;
+  font-weight: 500;
+}
+
+.network-detail {
+  color: @wifi_muted;
+  font-size: 10px;
+  font-weight: 400;
+}
+
+.network-detail.connected {
+  color: rgba(0, 255, 153, 0.88);
+}
+
+/* Row action pills */
+button.action-pill {
+  border-radius: 7px;
+  padding: 4px 10px;
+  min-height: 24px;
+  font-size: 11px;
+  font-weight: 600;
+}
+
+button.action-pill.connect {
+  color: @wifi_cyan;
+  background: rgba(51, 204, 255, 0.09);
+  border: 1px solid rgba(51, 204, 255, 0.28);
+}
+
+button.action-pill.connect:hover {
+  color: @wifi_mint;
+  background: rgba(0, 255, 153, 0.13);
+  border-color: rgba(0, 255, 153, 0.50);
+}
+
+button.action-pill.qr {
+  color: @wifi_mint;
+  background: rgba(0, 255, 153, 0.11);
+  border: 1px solid rgba(0, 255, 153, 0.38);
+  padding: 4px 11px;
+}
+
+button.action-pill.qr:hover {
+  color: @wifi_text;
+  background: rgba(0, 255, 153, 0.22);
+  border-color: rgba(0, 255, 153, 0.72);
+}
+
+.qr-btn-glyph {
+  font-size: 14px;
+  font-weight: 400;
+}
+
+button.action-pill.disconnect {
+  color: rgba(255, 255, 255, 0.82);
+  background: rgba(255, 255, 255, 0.06);
+  border: 1px solid rgba(255, 255, 255, 0.14);
+}
+
+button.action-pill.disconnect:hover {
+  color: @wifi_red;
+  background: rgba(255, 102, 102, 0.12);
+  border-color: rgba(255, 102, 102, 0.42);
+}
+
+button.forget-button {
+  color: rgba(255, 255, 255, 0.46);
+  background: transparent;
+  border: 1px solid transparent;
+  border-radius: 7px;
+  padding: 4px 6px;
+  min-width: 24px;
+  min-height: 24px;
+  font-size: 10px;
+  font-weight: 600;
+}
+
+button.forget-button:hover {
+  color: @wifi_red;
+  background: rgba(255, 102, 102, 0.10);
+  border-color: rgba(255, 102, 102, 0.30);
+}
+
+button.forget-button.armed {
+  color: @wifi_text;
+  background: rgba(255, 102, 102, 0.24);
+  border-color: rgba(255, 102, 102, 0.72);
+  padding: 4px 9px;
+}
+
+button.scan-button {
+  color: @wifi_cyan;
+  background: rgba(51, 204, 255, 0.09);
+  border: 1px solid rgba(51, 204, 255, 0.28);
+  border-radius: 7px;
+  padding: 3px 10px;
+  min-height: 24px;
+  font-size: 11px;
+  font-weight: 600;
+}
+
+button.scan-button:hover {
+  color: @wifi_mint;
+  background: rgba(0, 255, 153, 0.12);
+  border-color: rgba(0, 255, 153, 0.45);
+}
+
+button.scan-button.scanning {
+  color: @wifi_mint;
+  background: rgba(0, 255, 153, 0.11);
+  border-color: rgba(0, 255, 153, 0.45);
+}
+
+button.subtle-link-button {
+  color: @wifi_muted;
+  background: transparent;
+  border: none;
+  padding: 2px 4px;
+  min-height: 18px;
+  font-size: 10px;
+  font-weight: 500;
+}
+
+button.subtle-link-button:hover {
+  color: @wifi_cyan;
+}
+
+/* Inline prompts (passphrase & hidden SSID) */
+.prompt-card {
+  background: rgba(51, 204, 255, 0.08);
+  border: 1px solid rgba(51, 204, 255, 0.36);
+  border-radius: 10px;
+  padding: 11px;
+}
+
+.prompt-title {
+  color: @wifi_text;
+  font-size: 12px;
+  font-weight: 700;
+}
+
+entry.prompt-entry {
+  color: @wifi_text;
+  background: rgba(17, 17, 27, 0.68);
+  border: 1px solid rgba(51, 204, 255, 0.32);
+  border-radius: 7px;
+  padding: 5px 9px;
+  font-size: 12px;
+}
+
+button.prompt-cancel-button,
+button.prompt-confirm-button {
+  border-radius: 8px;
+  min-height: 28px;
+  padding: 3px 10px;
+  font-size: 11px;
+  font-weight: 600;
+}
+
+button.prompt-cancel-button {
+  color: @wifi_red;
+  background: rgba(255, 102, 102, 0.08);
+  border: 1px solid rgba(255, 102, 102, 0.32);
+}
+
+button.prompt-cancel-button:hover {
+  color: @wifi_text;
+  background: rgba(255, 102, 102, 0.24);
+  border-color: rgba(255, 102, 102, 0.72);
+}
+
+button.prompt-confirm-button {
+  color: @wifi_mint;
+  background: rgba(0, 255, 153, 0.12);
+  border: 1px solid rgba(0, 255, 153, 0.42);
+}
+
+button.prompt-confirm-button:hover {
+  color: @wifi_text;
+  background: rgba(0, 255, 153, 0.25);
+  border-color: rgba(0, 255, 153, 0.75);
+}
+
+/* QR Share Page */
+.qr-page {
+  padding: 2px 0;
+}
+
+button.back-button {
+  color: @wifi_cyan;
+  background: rgba(51, 204, 255, 0.08);
+  border: 1px solid rgba(51, 204, 255, 0.26);
+  border-radius: 7px;
+  padding: 4px 10px;
+  min-height: 26px;
+  font-size: 11px;
+  font-weight: 600;
+}
+
+button.back-button:hover {
+  color: @wifi_mint;
+  background: rgba(0, 255, 153, 0.12);
+  border-color: rgba(0, 255, 153, 0.46);
+}
+
+.qr-ssid {
+  color: @wifi_text;
+  font-size: 13px;
+  font-weight: 700;
+}
+
+.qr-meta {
+  color: @wifi_muted;
+  font-size: 10px;
+}
+
+.qr-surface {
+  background: #ffffff;
+  border-radius: 12px;
+  padding: 10px;
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.32);
+}
+
+.qr-caption {
+  color: @wifi_muted;
+  font-size: 11px;
+}
+
+.qr-secret-pill {
+  color: @wifi_mint;
+  background: rgba(17, 17, 27, 0.65);
+  border: 1px solid rgba(0, 255, 153, 0.28);
+  border-radius: 8px;
+  padding: 6px 10px;
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.empty-state {
+  color: @wifi_muted;
+  font-size: 11px;
+  font-weight: 400;
+  padding: 4px 2px;
+}
+
+.wifi-error {
+  color: @wifi_red;
+  background: rgba(255, 102, 102, 0.09);
+  border: 1px solid rgba(255, 102, 102, 0.25);
+  border-radius: 7px;
+  font-size: 11px;
+  padding: 8px;
+}
+
+button:disabled,
+switch:disabled {
+  opacity: 0.45;
+}
+
+tooltip {
+  color: @wifi_text;
+  background: rgba(17, 17, 27, 0.96);
+  border: 1px solid rgba(51, 204, 255, 0.3);
+  border-radius: 7px;
+}

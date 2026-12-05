@@ -1,0 +1,153 @@
+#!/usr/bin/python3 -I
+"""Read-only root helper invoked via pkexec to fetch a saved iwd Wi-Fi credential for QR sharing."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import re
+import sys
+from pathlib import Path
+
+IWD_STATE_DIR = Path("/var/lib/iwd")
+_PLAIN_SSID_RE = re.compile(r"^[A-Za-z0-9 _-]+$")
+
+
+def encode_iwd_filename(ssid: str, net_type: str) -> str:
+    """Encode an SSID and network type according to iwd.network(5) NAMING rules."""
+    if net_type not in ("psk", "open"):
+        raise ValueError(f"Unsupported network type: {net_type}")
+    raw = ssid.encode("utf-8")
+    if not (1 <= len(raw) <= 32) or b"\x00" in raw:
+        raise ValueError("Invalid SSID length.")
+    if _PLAIN_SSID_RE.match(ssid) and ssid not in (".", ".."):
+        stem = ssid
+    else:
+        stem = "=" + raw.hex()
+    return f"{stem}.{net_type}"
+
+
+def unescape_iwd_value(raw: str) -> str:
+    """Decode ell l_settings escape sequences (\\s, \\t, \\r, \\n, \\\\)."""
+    out: list[str] = []
+    i = 0
+    n = len(raw)
+    while i < n:
+        ch = raw[i]
+        if ch == "\\" and i + 1 < n:
+            nxt = raw[i + 1]
+            if nxt == "s":
+                out.append(" ")
+            elif nxt == "t":
+                out.append("\t")
+            elif nxt == "r":
+                out.append("\r")
+            elif nxt == "n":
+                out.append("\n")
+            elif nxt == "\\":
+                out.append("\\")
+            else:
+                out.append("\\")
+                out.append(nxt)
+            i += 2
+        else:
+            out.append(ch)
+            i += 1
+    return "".join(out)
+
+
+def parse_iwd_profile(text: str) -> dict[str, object]:
+    """Parse [Settings] and [Security] keys from an iwd .psk or .open file."""
+    section = ""
+    hidden = False
+    passphrase: str | None = None
+    preshared_key: str | None = None
+    encrypted = False
+
+    for line in text.splitlines():
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        if stripped.startswith("[") and stripped.endswith("]"):
+            section = stripped[1:-1].strip()
+            continue
+        if "=" not in line:
+            continue
+        key, value = line.split("=", 1)
+        key = key.strip()
+        value = value.lstrip(" \t")
+        if section == "Settings" and key == "Hidden":
+            hidden = value.strip().lower() in ("true", "1")
+        elif section == "Security":
+            if key == "Passphrase":
+                passphrase = unescape_iwd_value(value)
+            elif key == "PreSharedKey":
+                preshared_key = value.strip()
+            elif key in ("EncryptedSecurity", "EncryptedSalt"):
+                encrypted = True
+
+    return {
+        "hidden": hidden,
+        "passphrase": passphrase,
+        "preshared_key": preshared_key,
+        "encrypted": encrypted,
+    }
+
+
+def read_iwd_credential(ssid: str, net_type: str, state_dir: Path = IWD_STATE_DIR) -> dict[str, object]:
+    """Safely read the requested SSID profile from state_dir."""
+    filename = encode_iwd_filename(ssid, net_type)
+    base = state_dir.resolve()
+    target = (base / filename).resolve()
+    if target.parent != base:
+        raise ValueError("Resolved path escapes iwd state directory.")
+    if target.is_symlink() or not target.is_file():
+        raise FileNotFoundError(f"Saved iwd profile not found for {ssid}.")
+
+    parsed = parse_iwd_profile(target.read_text(encoding="utf-8"))
+    if net_type == "open":
+        return {
+            "ssid": ssid,
+            "security": "open",
+            "secret": "",
+            "hidden": bool(parsed["hidden"]),
+            "is_hex_psk": False,
+        }
+
+    if parsed["passphrase"] is not None:
+        return {
+            "ssid": ssid,
+            "security": "psk",
+            "secret": str(parsed["passphrase"]),
+            "hidden": bool(parsed["hidden"]),
+            "is_hex_psk": False,
+        }
+    if parsed["preshared_key"] is not None:
+        return {
+            "ssid": ssid,
+            "security": "psk",
+            "secret": str(parsed["preshared_key"]),
+            "hidden": bool(parsed["hidden"]),
+            "is_hex_psk": True,
+        }
+    if parsed["encrypted"]:
+        raise RuntimeError("This network profile uses systemd encryption and cannot be exported.")
+    raise RuntimeError("No passphrase or pre-shared key found in the saved iwd profile.")
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Read a saved iwd Wi-Fi credential for QR sharing.")
+    parser.add_argument("--ssid", required=True)
+    parser.add_argument("--type", required=True, choices=("psk", "open"))
+    args = parser.parse_args(argv)
+    try:
+        data = read_iwd_credential(args.ssid, args.type)
+    except Exception as error:
+        print(str(error), file=sys.stderr)
+        return 1
+    print(json.dumps(data))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

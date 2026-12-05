@@ -1,0 +1,102 @@
+/* ===== Waybar System Panels =====
+ * Append to ~/.config/waybar/style.css.
+ *
+ * Styles the connectivity island (#network, #bluetooth, #pulseaudio),
+ * the session button (#custom-power), and matching Waybar tooltips.
+ */
+
+@define-color panel-bg-alpha rgba(17, 17, 27, 0.8);
+@define-color panel-fg #ffffff;
+@define-color panel-cyan #33ccff;
+@define-color panel-mint #00ff99;
+@define-color panel-red #ff6666;
+
+tooltip {
+    background-color: rgba(17, 17, 27, 0.96);
+    background-image: none;
+    border: 1px solid rgba(51, 204, 255, 0.38);
+    border-radius: 12px;
+    box-shadow: 0 12px 30px rgba(0, 0, 0, 0.45);
+    padding: 0;
+}
+
+tooltip label {
+    color: rgba(255, 255, 255, 0.74);
+    padding: 10px 12px;
+    text-shadow: none;
+}
+
+/* Island containers (gradient-border trick) */
+#connectivity,
+#custom-power {
+    border: 2px solid transparent;
+    border-radius: 12px;
+    background-image: linear-gradient(@panel-bg-alpha, @panel-bg-alpha),
+                      linear-gradient(45deg, @panel-cyan, @panel-mint);
+    background-origin: border-box;
+    background-clip: padding-box, border-box;
+    padding: 2px 10px;
+    margin: 0 3px;
+    color: @panel-fg;
+}
+
+#network,
+#bluetooth,
+#pulseaudio {
+    background: transparent;
+    padding: 0 5px;
+    margin: 0;
+}
+
+#network {
+    color: @panel-cyan;
+    padding-right: 8px;
+    font-size: 16px;
+}
+
+#network.disconnected {
+    color: @panel-red;
+}
+
+#bluetooth {
+    color: @panel-cyan;
+    padding: 0 8px 0 9px;
+    font-size: 16px;
+    transition: color 0.1s ease, text-shadow 0.1s ease;
+}
+
+#bluetooth.connected {
+    color: @panel-mint;
+    text-shadow: 0 0 6px rgba(0, 255, 153, 0.45);
+}
+
+#bluetooth.off,
+#bluetooth.disabled,
+#bluetooth.no-controller {
+    color: rgba(255, 255, 255, 0.45);
+    text-shadow: none;
+}
+
+#bluetooth:hover {
+    color: @panel-mint;
+    text-shadow: 0 0 6px @panel-mint;
+}
+
+#pulseaudio {
+    color: @panel-mint;
+}
+
+#pulseaudio.muted {
+    color: @panel-red;
+}
+
+#custom-power {
+    padding-right: 12px;
+    padding-left: 8px;
+    transition: color 0.1s ease, text-shadow 0.1s ease;
+}
+
+#custom-power:hover {
+    text-shadow: 0 0 8px @panel-mint;
+    color: @panel-mint;
+}
